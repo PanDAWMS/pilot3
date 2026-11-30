@@ -991,7 +991,7 @@ class StagingClient:
                 code = ErrorCodes.BADQUEUECONFIGURATION
             else:
                 code = ErrorCodes.STAGEINFAILED if self.mode == 'stage-in' else ErrorCodes.STAGEOUTFAILED  # is it stage-in/out?
-            details = str(caught_errors) + ":" + f'failed to transfer files using copytools={copytools}'
+            details = f'caught exceptions={caught_errors}: failed to transfer files using copytools={copytools}'
             self.logger.fatal(details)
             if raise_exception:
                 raise PilotException(details, code=code)
