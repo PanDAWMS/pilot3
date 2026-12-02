@@ -21,6 +21,8 @@
 
 """Auxiliary functions."""
 
+from __future__ import annotations
+
 import logging
 import os
 import platform
@@ -93,6 +95,66 @@ def get_pilot_id(version_tag: str) -> str:
     unique_id = os.environ.get("GTAG", "unknown")
     pilotversion = os.environ.get('PILOT_VERSION')
     return f'{pilotversion}-{version_tag}-{unique_id}'
+
+
+# Queue catchall key controlling whether the PanDA job id is appended to a URL-type
+# pilot id (GTAG): PILOTID_ADD_PANDAID=false disables it, PILOTID_ADD_PANDAID=true forces it.
+# Without the key, the site-name default below applies (no CRIC change needed).
+PILOTID_ADD_PANDAID_KEY = 'pilotid_add_pandaid'
+
+# Sites whose name contains this marker get the job id appended by default
+# (Perlmutter portal submission, where logs are exported per job under GTAG/<PandaID>)
+PILOTID_ADD_PANDAID_SITE_MARKER = 'perlmutter'
+
+
+def add_pandaid_to_pilot_id(site_name: str | None, catchall: str | None) -> bool:
+    """Decide whether the PanDA job id should be appended to a URL-type pilot id.
+
+    The queue catchall key ``PILOTID_ADD_PANDAID=true|false`` (case-insensitive) takes
+    precedence. Without it, the job id is appended only for sites whose name contains
+    ``perlmutter``. An unrecognised value is ignored (with a warning) and the default applies.
+
+    Args:
+        site_name: PanDA site name (PILOT_SITENAME), may be None.
+        catchall: Queue catchall field, may be None or empty.
+
+    Returns:
+        True if the job id should be appended, False otherwise.
+    """
+    value = get_key_value(catchall.lower(), key=PILOTID_ADD_PANDAID_KEY) if catchall else None
+    if value in {'true', 'yes', '1'}:
+        return True
+    if value in {'false', 'no', '0'}:
+        return False
+    if value is not None:
+        logger.warning(f'ignoring unrecognised value for catchall key {PILOTID_ADD_PANDAID_KEY}: {value} (expected true/false)')
+
+    return PILOTID_ADD_PANDAID_SITE_MARKER in (site_name or '').lower()
+
+
+def build_job_pilot_id(gtag: str, job_id: Any, site_name: str | None, catchall: str | None) -> str:
+    """Build the pilot id reported to the server for a given job.
+
+    The pilot id is the GTAG value. If GTAG is a URL (pointing to the pilot/job logs)
+    and add_pandaid_to_pilot_id() says so, the PanDA job id is appended, giving the
+    job-specific log directory URL that the PanDA monitor links to.
+
+    Args:
+        gtag: GTAG value (may be a URL, a plain string, or "unknown").
+        job_id: PanDA job id, may be None.
+        site_name: PanDA site name (PILOT_SITENAME), may be None.
+        catchall: Queue catchall field, may be None or empty.
+
+    Returns:
+        The pilot id.
+    """
+    if not gtag.startswith('http') or not job_id:
+        return gtag
+
+    if add_pandaid_to_pilot_id(site_name, catchall):
+        return f"{gtag}/{job_id}"
+
+    return gtag
 
 
 def is_virtual_machine() -> bool:
