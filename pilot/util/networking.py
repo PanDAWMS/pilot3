@@ -45,12 +45,33 @@ def dump_ipv6_info() -> None:
     _, stdout, stderr = execute(cmd, timeout=10)
     if stdout:
         ipv6 = extract_ipv6_addresses(stdout)
-        if ipv6:
+        if ipv6 and not has_global_ipv6(ipv6):
+            logger.info(f'IPv6 addresses: {ipv6} (link-local only - no global IPv6 connectivity)')
+        elif ipv6:
             logger.info(f'IPv6 addresses: {ipv6}')
         else:
             logger.warning('no IPv6 addresses were found')
     else:
         logger.warning(f'failed to run ifconfig: {stderr}')
+
+
+def has_global_ipv6(addresses: list) -> bool:
+    """Return ``True`` if any of the IPv6 *addresses* is global (not link-local, loopback etc.).
+
+    Args:
+        addresses: IPv6 addresses as strings, possibly with a ``%zone`` or ``/prefix`` suffix.
+
+    Returns:
+        ``True`` if at least one address is a global unicast address, ``False`` otherwise.
+    """
+    for address in addresses:
+        try:
+            if ipaddress.IPv6Address(address.split('%')[0].split('/')[0]).is_global:
+                return True
+        except ValueError:
+            continue
+
+    return False
 
 
 def extract_ipv6_addresses(ifconfig_output: str) -> list:

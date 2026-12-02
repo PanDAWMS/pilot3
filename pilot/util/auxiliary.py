@@ -23,8 +23,11 @@
 
 import logging
 import os
+import platform
 import re
 import shlex
+import shutil
+import ssl
 import sys
 
 from collections.abc import Set, Mapping
@@ -115,9 +118,30 @@ def is_virtual_machine() -> bool:
 
 
 def display_architecture_info() -> None:
-    """Display OS/architecture information from /etc/os-release."""
+    """Display OS/architecture information from /etc/os-release, and the TLS libraries in use."""
     logger.info("architecture information:")
     dump("/etc/os-release")
+    display_tls_info()
+
+
+def display_tls_info() -> None:
+    """Display the Python version and the OpenSSL versions used by Python (urllib) and curl.
+
+    The pilot talks to the PanDA server with urllib and falls back to curl, and the two can use
+    different TLS libraries (e.g. a site-built Python with its own OpenSSL, as at LRZ, where
+    urllib TLS handshakes timed out while curl worked).
+    """
+    logger.info(f"Python {platform.python_version()} uses {ssl.OPENSSL_VERSION}")
+    if not shutil.which("curl"):
+        logger.warning("curl is not available")
+        return
+
+    _, stdout, stderr = execute("curl --version", timeout=10)
+    first_line = stdout.splitlines()[0] if stdout else ""
+    if first_line:
+        logger.info(f"curl version: {first_line}")
+    else:
+        logger.warning(f"failed to get the curl version: {stderr}")
 
 
 def get_batchsystem_jobid() -> tuple[Optional[str], str]:

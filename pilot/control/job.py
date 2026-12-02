@@ -2416,8 +2416,8 @@ def get_job_definition_from_server(args: Any, taskid: str = "") -> dict:
     cmd = https.get_server_command(args.url, args.port, cmd="api/v1/pilot/acquire_jobs")
     if cmd != "":
         logger.info(f'executing server command: {cmd}')
-        if "curlgetjob" in infosys.queuedata.catchall:
-            res = https.request(cmd, data=data)
+        if "curlgetjob" in infosys.queuedata.catchall or https.urllib_tls_broken():
+            res = https.request(cmd, data=data, ipv=getattr(args, "internet_protocol_version", None))
         else:
             res = https.request2(cmd, json_body=data, panda=True)  # will be a dictionary
 
@@ -2427,7 +2427,7 @@ def get_job_definition_from_server(args: Any, taskid: str = "") -> dict:
                 # the curl fallback would only resend the same token
                 logger.warning('the server rejected the authentication - curl fallback skipped')
             elif not res or isinstance(res, str):  # fallback to curl solution
-                res = https.request(cmd, data=data)
+                res = https.request(cmd, data=data, ipv=getattr(args, "internet_protocol_version", None))
 
     return res
 

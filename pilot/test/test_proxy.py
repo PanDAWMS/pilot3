@@ -43,6 +43,9 @@ from pilot.common.errorcodes import ErrorCodes
 
 errors = ErrorCodes()
 
+# what the curl fallback (https.request) returns when the connection fails
+CURL_FAILURE = 'failed to send request: curl exit 7: Failed to connect'
+
 
 def _make_user_proxy_module():
     """Return a fake pilot.user.atlas.proxy module for sys.modules injection."""
@@ -58,18 +61,24 @@ def _make_user_proxy_module():
 class TestGetProxyRetry(unittest.TestCase):
     """get_proxy() must retry on transient network errors and not on server errors."""
 
-    def _run_get_proxy(self, request2_side_effect, write_file_ok=True):
+    def _run_get_proxy(self, request2_side_effect, write_file_ok=True, curl_return=CURL_FAILURE):
         """Drive get_proxy() with the given request2 side-effects.
+
+        urllib TLS is assumed to work and no OIDC token is configured, so a transport failure
+        of request2 is followed by one curl request with X.509 authentication, which returns
+        *curl_return*.
 
         Args:
             request2_side_effect: Value or list of values returned by successive
                 calls to ``https.request2``.
             write_file_ok: Whether the proxy file write should succeed.
+            curl_return: Value returned by the curl fallback (``https.request``).
 
         Returns:
             Tuple of (result, path, n_request2_calls, n_sleep_calls).
         """
         from pilot.util.proxy import get_proxy
+        from pilot.util.https import is_transport_failure
 
         if not isinstance(request2_side_effect, list):
             request2_side_effect = [request2_side_effect]
@@ -92,6 +101,10 @@ class TestGetProxyRetry(unittest.TestCase):
 
                 mock_cfg.Pilot.pandaserver = 'https://pandaserver.cern.ch'
                 mock_https.request2.side_effect = request2_side_effect
+                mock_https.urllib_tls_broken.return_value = False
+                mock_https.is_transport_failure.side_effect = is_transport_failure
+                mock_https.get_local_oidc_token_info.return_value = (None, None)
+                mock_https.request.return_value = curl_return
 
                 result, path = get_proxy('/tmp/x509up_u0.proxy', 'atlas')
                 return result, path, mock_https.request2.call_count, mock_sleep.call_count
@@ -141,6 +154,7 @@ class TestGetProxyRetry(unittest.TestCase):
     def test_retry_sleep_duration(self):
         """Each retry must sleep for exactly 10 seconds."""
         from pilot.util.proxy import get_proxy
+        from pilot.util.https import is_transport_failure
 
         transient = 'failed to send request: timeout'
         good = {'StatusCode': 0, 'userProxy': '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n'}
@@ -162,6 +176,10 @@ class TestGetProxyRetry(unittest.TestCase):
 
                 mock_cfg.Pilot.pandaserver = 'https://pandaserver.cern.ch'
                 mock_https.request2.side_effect = [transient, good]
+                mock_https.urllib_tls_broken.return_value = False
+                mock_https.is_transport_failure.side_effect = is_transport_failure
+                mock_https.get_local_oidc_token_info.return_value = (None, None)
+                mock_https.request.return_value = CURL_FAILURE
                 get_proxy('/tmp/x509up_u0.proxy', 'atlas')
 
             mock_sleep.assert_called_once_with(10)

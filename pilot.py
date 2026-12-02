@@ -83,6 +83,7 @@ from pilot.util.heartbeat import update_pilot_heartbeat
 from pilot.util.https import (
     get_panda_server,
     https_setup,
+    install_ipv4_opener,
     send_update,
     get_memory_limits
 )
@@ -148,7 +149,7 @@ def main() -> int:  # noqa: C901
     if args.update_server and args.workerpilotstatusupdate:
         send_worker_status(
             "started", args.queue, args.url, args.port, logger, "IPv6"
-        )  # note: assuming IPv6, fallback in place
+        )  # note: queuedata (PQ.params.internet_protocol_version) is not available yet - system default IP version
 
     #
     if "PTEST" in args.queue:
@@ -188,6 +189,20 @@ def main() -> int:  # noqa: C901
         logger.fatal(error)
         return error.get_error_code()
 
+    # handle special CRIC variables via params
+    # internet protocol versions 'IPv4' or 'IPv6' can be set via CRIC PQ.params.internet_protocol_version
+    # (must be defined per PQ if wanted). The pilot default is IPv6, which means that the system's
+    # address selection is used (IPv4 is not forced). Set before any further server communication
+    args.internet_protocol_version = (
+        infosys.queuedata.params.get("internet_protocol_version", "IPv6")
+        if infosys.queuedata.params
+        else "IPv6"
+    )
+    environ["PILOT_IP_VERSION"] = args.internet_protocol_version
+    if args.internet_protocol_version == "IPv4":
+        # also force IPv4 for urlopen() calls made without an SSL context
+        install_ipv4_opener()
+
     # update the OIDC token if necessary (after queuedata has been downloaded, since PQ.catchall can contain instruction to prevent token renewal)
     if 'no_token_renewal' in infosys.queuedata.catchall or args.token_renewal is False:
         logger.info("OIDC token will not be renewed by the pilot")
@@ -203,7 +218,7 @@ def main() -> int:  # noqa: C901
     user = __import__(f'pilot.user.{pilot_user}.common', globals(), locals(), [pilot_user], 0)
     if user.allow_send_workernode_map():
         try:
-            send_workernode_map(infosys.queuedata.site, infosys.queuedata.name, args.url, args.port, "IPv6", logger)  # note: assuming IPv6, fallback in place
+            send_workernode_map(infosys.queuedata.site, infosys.queuedata.name, args.url, args.port, args.internet_protocol_version, logger)
         except Exception as error:
             logger.warning(f"exception caught when sending workernode map: {error}")
         if args.update_server:
@@ -215,16 +230,6 @@ def main() -> int:  # noqa: C901
                 logger.debug(f"resource types: {memory_limits}")
                 if memory_limits:
                     pilot_cache.resource_types = memory_limits
-
-    # handle special CRIC variables via params
-    # internet protocol versions 'IPv4' or 'IPv6' can be set via CRIC PQ.params.internet_protocol_version
-    # (must be defined per PQ if wanted). The pilot default is IPv6
-    args.internet_protocol_version = (
-        infosys.queuedata.params.get("internet_protocol_version", "IPv6")
-        if infosys.queuedata.params
-        else "IPv6"
-    )
-    environ["PILOT_IP_VERSION"] = args.internet_protocol_version
 
     # set the site name for rucio
     environ["PILOT_RUCIO_SITENAME"] = (
