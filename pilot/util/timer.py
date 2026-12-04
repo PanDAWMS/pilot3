@@ -135,9 +135,16 @@ class TimedProcess:
     """Process-based timer implementation using the ``multiprocessing`` module.
 
     Uses a shared Queue to return the result from a completely isolated memory
-    space. Python's default multiprocessing uses pickle for serialization, which
-    cannot properly handle local or decorated functions (affects Windows only).
-    Traceback data is printed to stderr.
+    space. The child is always started with the ``fork`` start method: the
+    target (``_execute``) and typically the wrapped function are local objects,
+    which ``spawn`` and ``forkserver`` would have to pickle and cannot. Python
+    3.14 made ``forkserver`` the default on Linux, so relying on the default
+    start method breaks every decorated call. Traceback data is printed to
+    stderr.
+
+    Note that the wrapped function runs in a separate process, so it cannot
+    change the state of the calling process (e.g. reap its child processes).
+    Prefer ``TimedThread`` for anything cheap or state-dependent.
     """
 
     def __init__(self, _timeout):
@@ -182,8 +189,10 @@ class TimedProcess:
         # do not put this import at the top since it can possibly interfere with some modules (esp. Google Cloud Logging modules)
         import multiprocessing  # pylint: disable=import-outside-toplevel
 
-        queue = multiprocessing.Queue(1)
-        process = multiprocessing.Process(target=_execute, args=(func, args, kwargs, queue))
+        # fork explicitly: spawn/forkserver (the Python 3.14+ Linux default) cannot pickle local functions
+        ctx = multiprocessing.get_context('fork')
+        queue = ctx.Queue(1)
+        process = ctx.Process(target=_execute, args=(func, args, kwargs, queue))
         process.daemon = True
         process.start()
 

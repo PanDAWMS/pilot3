@@ -17,7 +17,7 @@
 #
 # Authors:
 # - Alexey Anisenkov, anisyonk@cern.ch, 2018
-# - Paul Nilsson, paul.nilsson@cern.ch, 2019-24
+# - Paul Nilsson, paul.nilsson@cern.ch, 2019-26
 
 """
 Base loader class to retrieve data from Ext sources (file, url).
@@ -37,7 +37,10 @@ from datetime import (
 )
 from typing import Any, Optional
 
-from pilot.util.timer import timeout
+from pilot.util.timer import (
+    timeout,
+    TimedThread
+)
 from pilot.util.https import download_file
 
 logger = logging.getLogger(__name__)
@@ -99,7 +102,9 @@ class DataLoader:
         Returns:
             Any: data loaded from the url or file content if url passed is a filename.
         """
-        @timeout(seconds=20)
+        # a thread is enough for a file read (a hung CVMFS read only leaves a daemon thread behind);
+        # the process-based timer would have to pickle this local function under spawn/forkserver
+        @timeout(seconds=20, timer=TimedThread)
         def _readfile(url: str) -> str:
             """Read file content.
 
