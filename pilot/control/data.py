@@ -57,6 +57,7 @@ import time
 import traceback
 import queue
 from collections import namedtuple
+from copy import copy as copy_object
 from typing import Any, Optional
 from pathlib import Path
 
@@ -1014,6 +1015,56 @@ def refresh_job_proxies_before_stageout() -> None:
         logger.warning(f'unified dispatch user proxy could not be renewed before stage-out: {diagnostics}')
 
 
+def allow_rse_status_ranking(job: JobData, altstageout: bool) -> bool:
+    """Decide if an unavailable (e.g. in downtime) output RSE may be replaced by an available one (ATLASPANDA-1714).
+
+    Using another RSE than the primary one means using the alternative storage, so this is
+    only done when alternative stage-out is allowed for the job, and only for production jobs.
+    The queue can switch the RSE status ordering off with ``RSE_STATUS_ORDER=off`` in the catchall.
+
+    Args:
+        job: Job object.
+        altstageout: True if alternative stage-out is allowed for the job.
+
+    Returns:
+        True if the output RSEs may be ranked by status.
+    """
+    if not altstageout:
+        return False
+    if job.is_analysis():
+        logger.debug('output RSEs will not be ranked by status for user analysis jobs')
+        return False
+
+    return True
+
+
+def rank_container_destinations(job: JobData, xdata: list, activity: list) -> None:
+    """Replace unavailable output RSEs before a containerised stage-out (ATLASPANDA-1714).
+
+    The containerised stage-out script resolves the destinations itself, but it keeps a
+    destination that is set and allowed. Only the files whose destination is replaced are
+    changed here; they are marked as alt-staged. Failures are logged and ignored.
+
+    Args:
+        job: Job object.
+        xdata: List of :class:`~pilot.info.filespec.FileSpec` objects to transfer.
+        activity: Ordered list of storage activities.
+    """
+    try:
+        client = StageOutClient(job.infosys, logger=logger, workdir=job.workdir)
+        ranked = [copy_object(fspec) for fspec in xdata]
+        client.prepare_destinations(ranked, activity, alt_exclude=list(filter(None, [job.nucleus])), rank_by_status=True)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        logger.warning(f'failed to rank the output RSEs by status: {error}')
+        return
+
+    for fspec, ranked_fspec in zip(xdata, ranked):
+        if ranked_fspec.is_altstaged and ranked_fspec.ddmendpoint != fspec.ddmendpoint:
+            logger.info(f'lfn={fspec.lfn}: destination {fspec.ddmendpoint or "(not set)"} replaced by {ranked_fspec.ddmendpoint}')
+            fspec.ddmendpoint = ranked_fspec.ddmendpoint
+            fspec.is_altstaged = True
+
+
 def _do_stageout(job: JobData, args: object, xdata: list, activity: list, title: str, ipv: str = 'IPv6') -> bool:
     """Use the ``StageOutClient`` in the Data API to perform stage-out.
 
@@ -1095,6 +1146,8 @@ def _do_stageout(job: JobData, args: object, xdata: list, activity: list, title:
     if use_container:
         logger.info('stage-out will be done in a container')
         try:
+            if allow_rse_status_ranking(job, job.allow_altstageout()):
+                rank_container_destinations(job, xdata, activity)
             eventtype, localsite, remotesite = get_trace_report_variables(job, label=label)
             containerise_middleware(job, args, xdata, eventtype, localsite, remotesite,
                                     label=label,
@@ -1119,10 +1172,12 @@ def _do_stageout(job: JobData, args: object, xdata: list, activity: list, title:
             #if not is_unified:
             #    client.prepare_destinations(xdata, activity)  ## FIX ME LATER: split activities: for astorages and for copytools (to unify with ES workflow)
 
-            ## FIX ME LATER: split activities: for `astorages` and `copytools` (to unify with ES workflow)
-            client.prepare_destinations(xdata, activity, alt_exclude=list(filter(None, [job.nucleus])))
-
             altstageout = job.allow_altstageout()
+
+            ## FIX ME LATER: split activities: for `astorages` and `copytools` (to unify with ES workflow)
+            client.prepare_destinations(xdata, activity, alt_exclude=list(filter(None, [job.nucleus])),
+                                        rank_by_status=allow_rse_status_ranking(job, altstageout))
+
             client.transfer(xdata, activity, raise_exception=not altstageout, **kwargs)
             remain_files = [entry for entry in xdata if entry.require_transfer()]
             # check if alt stageout can be applied (all remain files must have alt storage declared ddmendpoint_alt)

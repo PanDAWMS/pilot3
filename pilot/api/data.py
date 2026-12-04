@@ -100,6 +100,7 @@ except ImportError:
     requests = None  # type: ignore[assignment]
 
 from pilot.info import infosys
+from pilot.info import rsestatus
 from pilot.common.exception import (
     PilotException,
     ErrorCodes,
@@ -401,6 +402,10 @@ class StagingClient:
         ``activities`` using ``queuedata.astorages``.  Falls back to
         ``fspec.ddmendpoint`` when no storages are configured.
 
+        At stage-in, the endpoints are ordered by their CRIC status so that an
+        unavailable (``OFF``) endpoint is tried last (see
+        :meth:`order_by_rse_status`).
+
         Args:
             files: List of :class:`~pilot.info.filespec.FileSpec` objects whose
                 ``inputddms`` attribute will be populated.
@@ -410,18 +415,60 @@ class StagingClient:
         astorages = self.infosys.queuedata.astorages if self.infosys and self.infosys.queuedata else {}
         activities = activities or ['read_lan']
 
-        storages = next((astorages.get(a) for a in activities if astorages.get(a)), None) or []
+        activity = next((a for a in activities if astorages.get(a)), None)
+        storages = astorages[activity] if activity else []
 
         #if not storages:  ## ignore empty astorages
         #    activity = activities[0]
         #    raise PilotException("Failed to resolve input sources: no associated storages defined for activity=%s (%s)"
         #                         % (activity, ','.join(activities)), code=ErrorCodes.NOSTORAGE, state='NO_ASTORAGES_DEFINED')
 
+        if self.mode == 'stage-in' and len(storages) > 1 and any(not fdat.inputddms for fdat in files):
+            storages = self.order_by_rse_status(storages, activity)
+
         for fdat in files:
             if not fdat.inputddms:
                 fdat.inputddms = storages
             if not fdat.inputddms and fdat.ddmendpoint:
                 fdat.inputddms = [fdat.ddmendpoint]
+
+    def get_rse_status_order(self) -> str:
+        """Return the RSE status ordering mode of the queue (``RSE_STATUS_ORDER`` in the catchall).
+
+        Returns:
+            ``off``, ``offline`` (default) or ``test``.
+        """
+        queuedata = self.infosys.queuedata if self.infosys else None
+        return rsestatus.get_order_mode(getattr(queuedata, 'catchall', '') if queuedata else '')
+
+    def order_by_rse_status(self, rses: list, activity: str) -> list:
+        """Order RSEs by their current CRIC status, so that unavailable RSEs are tried last.
+
+        The configured order is kept among RSEs with the same status, and when the
+        status is disabled for the queue, not used for the activity, or not available.
+        The status is only downloaded when there is something to order.
+
+        Args:
+            rses: RSE names in their configured order.
+            activity: Storage activity, e.g. ``read_lan`` or ``write_lan``.
+
+        Returns:
+            New list of RSE names.
+        """
+        rses = list(rses)
+        mode = self.get_rse_status_order()
+        if len(rses) < 2 or mode == rsestatus.ORDER_OFF or not rsestatus.get_status_activity(activity):
+            return rses
+
+        status = rsestatus.get_rse_status(rses)
+        ordered = rsestatus.order_rses(rses, activity, status, mode)
+        if ordered != rses:
+            self.logger.info(f'[{activity}] RSE status ({mode}): {rsestatus.describe(rses, activity, status)} '
+                             f'- will try RSEs in the order {ordered} instead of {rses}')
+        elif status:
+            self.logger.debug(f'[{activity}] RSE status ({mode}): {rsestatus.describe(rses, activity, status)} - order unchanged')
+
+        return ordered
 
     def print_replicas(self, replicas: list, label: str = 'unsorted') -> None:
         """Log a labelled summary of replica PFNs for debugging.
@@ -481,6 +528,32 @@ class StagingClient:
             xreplicas.append((pfn, xdat))
 
         return xreplicas
+
+    def order_wan_replicas_by_rse_status(self, replicas: list, inputddms: list) -> list:
+        """Order the WAN replicas by the read_wan status of their RSEs, so that unavailable RSEs come last.
+
+        Replicas on ``inputddms`` (LAN) keep their position at the front; the WAN
+        replicas keep their order among RSEs with the same status.
+
+        Args:
+            replicas: List of ``(pfn, replica_data)`` tuples as returned by :meth:`sort_replicas`.
+            inputddms: LAN DDM endpoint names.
+
+        Returns:
+            list: Re-ordered list of ``(pfn, replica_data)`` tuples.
+        """
+        lan = [replica for replica in replicas if replica[1].get('rse') in (inputddms or [])]
+        wan = [replica for replica in replicas if replica[1].get('rse') not in (inputddms or [])]
+        rses = list(dict.fromkeys(xdat.get('rse') for _, xdat in wan))
+        if len(rses) < 2:
+            return replicas
+
+        ordered = self.order_by_rse_status(rses, 'read_wan')
+        if ordered == rses:
+            return replicas
+        rank = {rse: index for index, rse in enumerate(ordered)}
+
+        return lan + sorted(wan, key=lambda replica: rank[replica[1].get('rse')])
 
     def resolve_replicas(self, files: list, use_vp: bool = False) -> list:
         """Populate ``fspec.replicas`` for each file by querying the replica catalog.
@@ -723,6 +796,8 @@ class StagingClient:
         # prefer replicas from inputddms first
         #self.print_replicas(sorted_replicas)
         xreplicas = self.sort_replicas(sorted_replicas, fdat.inputddms)
+        if fdat.allow_wan:  # try WAN replicas on unavailable RSEs last (the LAN order follows fdat.inputddms)
+            xreplicas = self.order_wan_replicas_by_rse_status(xreplicas, fdat.inputddms)
         self.print_replicas(xreplicas)
 
         for pfn, xdat in xreplicas:
@@ -1592,7 +1667,8 @@ class StageOutClient(StagingClient):
 
     mode = "stage-out"
 
-    def prepare_destinations(self, files: list, activities: Union[list, str], alt_exclude: list = None) -> list:
+    def prepare_destinations(self, files: list, activities: Union[list, str], alt_exclude: list = None,
+                             rank_by_status: bool = False) -> list:
         """Resolve the output RSE (``fspec.ddmendpoint``) for each file.
 
         Determines the primary and alternative DDM endpoints by matching the
@@ -1600,6 +1676,14 @@ class StageOutClient(StagingClient):
         already have an endpoint set are re-mapped to the default endpoint if
         their current endpoint is not in the allowed storage list; the original
         value is then used as the alternative destination.
+
+        With ``rank_by_status``, a primary endpoint that is unavailable according
+        to its CRIC status (e.g. in downtime) is replaced by the best available
+        endpoint of the list (never one in ``alt_exclude``), and the alternative
+        is resolved from the new primary, so that the unavailable endpoint is
+        tried last (ATLASPANDA-1714). Such files are marked as alt-staged
+        (``fspec.is_altstaged``). The caller decides when this is allowed (it
+        means using the alternative storage).
 
         Args:
             files: List of :class:`~pilot.info.filespec.FileSpec` objects whose
@@ -1609,6 +1693,8 @@ class StageOutClient(StagingClient):
             alt_exclude: Global list of endpoint names that must not be used as
                 alternative destinations (e.g. endpoints that have already
                 failed).
+            rank_by_status: Replace an unavailable primary endpoint by an
+                available one from the list.
 
         Raises:
             PilotException: If ``activities`` is empty, or if no associated
@@ -1633,9 +1719,11 @@ class StageOutClient(StagingClient):
         astorages = self.infosys.queuedata.astorages or {}
         storages = None
         activity = activities[0]
+        storage_activity = activity
         for a in activities:
             storages = astorages.get(a, {})
             if storages:
+                storage_activity = a
                 break
 
         if not storages:
@@ -1659,14 +1747,15 @@ class StageOutClient(StagingClient):
                 cur += 1
             return alt
 
-        # default destination
-        ddm = storages[0]  # take the fist choice for now, extend the logic later if need
+        # default destination: the first choice, unless it is unavailable (rank_by_status)
+        ddm = self.resolve_primary_by_status(storages[0], storages, storage_activity, alt_exclude) if rank_by_status else storages[0]
         ddm_alt = resolve_alt_destination(ddm, exclude=alt_exclude)
 
         self.logger.info(f"[prepare_destinations][{activity}]: allowed (local) destinations: {storages}, alt_exclude={alt_exclude}")
         self.logger.info(f"[prepare_destinations][{activity}]: resolved default destination: ddm={ddm}, ddm_alt={ddm_alt}")
 
         for e in files:
+            unranked = e.ddmendpoint if e.ddmendpoint in storages else storages[0]  # the primary destination without rank_by_status
             if not e.ddmendpoint:  # no preferences => use default destination
                 self.logger.info("[prepare_destinations][%s]: fspec.ddmendpoint is not set for lfn=%s"
                                  " .. will use default ddm=%s as (local) destination; ddm_alt=%s", activity, e.lfn, ddm, ddm_alt)
@@ -1680,12 +1769,51 @@ class StageOutClient(StagingClient):
                 e.ddmendpoint_alt = e.ddmendpoint if e.ddmendpoint not in alt_exclude else None
                 e.ddmendpoint = ddm  # use default destination, check/verify nucleus case
             else:  # set corresponding ddmendpoint_alt if exist (next entry in cycled storages list)
+                if rank_by_status:
+                    e.ddmendpoint = self.resolve_primary_by_status(e.ddmendpoint, storages, storage_activity, alt_exclude)
                 e.ddmendpoint_alt = resolve_alt_destination(e.ddmendpoint, exclude=alt_exclude)
 
+            self.mark_altstaged(e, unranked, activity)
             self.logger.info("[prepare_destinations][%s]: use ddmendpoint_alt=%s for fspec.ddmendpoint=%s",
                              activity, e.ddmendpoint_alt, e.ddmendpoint)
 
         return files
+
+    def mark_altstaged(self, fspec: Any, unranked: str, activity: str) -> None:
+        """Mark a file as alt-staged if its destination is not the one it would have had without the RSE status.
+
+        Args:
+            fspec: :class:`~pilot.info.filespec.FileSpec` object with the resolved ``ddmendpoint``.
+            unranked: Primary destination without the RSE status ranking.
+            activity: Storage activity (for the log message).
+        """
+        if fspec.ddmendpoint == unranked:
+            return
+
+        fspec.is_altstaged = True
+        self.logger.info("[prepare_destinations][%s]: lfn=%s will be transferred to the alternative destination %s since "
+                         "the primary destination %s is unavailable", activity, fspec.lfn, fspec.ddmendpoint, unranked)
+
+    def resolve_primary_by_status(self, primary: str, storages: list, activity: str, exclude: list = None) -> str:
+        """Return the destination to use instead of ``primary`` if it is unavailable according to its CRIC status.
+
+        The candidates are ``primary`` followed by the other endpoints of ``storages`` (in their configured order)
+        that are not in ``exclude``; the first candidate of the best status is returned. ``primary`` is therefore
+        kept unless another candidate has a better status, e.g. when all endpoints are unavailable.
+
+        Args:
+            primary: Primary destination.
+            storages: Allowed (local) destinations in their configured order.
+            activity: Storage activity, e.g. ``write_lan``.
+            exclude: Endpoints that must not be promoted (e.g. the nucleus).
+
+        Returns:
+            Destination RSE name.
+        """
+        exclude = set(exclude or [])
+        candidates = [primary] + [rse for rse in storages if rse != primary and rse not in exclude]
+
+        return self.order_by_rse_status(candidates, activity)[0]
 
     @classmethod
     def get_path(cls, scope: str, lfn: str) -> str:

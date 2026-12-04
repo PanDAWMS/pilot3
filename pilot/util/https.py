@@ -2559,7 +2559,7 @@ def x509_failover_available(min_lifetime: int = 0) -> bool:
 
 
 def send_x509_request(url: str, data_bytes: bytes | None = None, headers: dict[str, str] | None = None,
-                      method: str = "GET") -> tuple[bool, str]:
+                      method: str = "GET", timeout: float | None = None) -> tuple[bool, str]:
     """Send a request authenticated with the pilot's X.509 proxy (mutual TLS) and no token.
 
     Any ``Authorization`` and ``Origin`` headers are removed, since the PanDA server
@@ -2570,6 +2570,7 @@ def send_x509_request(url: str, data_bytes: bytes | None = None, headers: dict[s
         data_bytes: Request body (already encoded, possibly gzipped), or ``None``.
         headers: Request headers; ``Content-Encoding`` must match *data_bytes*.
         method: HTTP method.
+        timeout: Socket time-out in seconds; ``None`` means ``[Pilot] http_maxtime``.
 
     Returns:
         A tuple ``(ok, text)`` where *text* is the response body when *ok* is ``True``,
@@ -2592,7 +2593,7 @@ def send_x509_request(url: str, data_bytes: bytes | None = None, headers: dict[s
 
     req = urllib.request.Request(url, data=data_bytes, headers=_headers, method=method)
     try:
-        with open_url(req, context=ssl_context, timeout=config.Pilot.http_maxtime) as response:
+        with open_url(req, context=ssl_context, timeout=timeout or config.Pilot.http_maxtime) as response:
             text = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         try:
