@@ -24,6 +24,9 @@
 
 Timer stops execution of wrapped function if it reaches the limit of provided time. Supports decorator feature.
 
+The default timer is ``TimedThread``. ``TimedProcess`` remains available for callers that need a
+killable worker, at the cost of forking the (multithreaded) pilot process.
+
 :author: Alexey Anisenkov
 :contact: anisyonk@cern.ch
 :date: March 2018
@@ -220,7 +223,9 @@ class TimedProcess:
         raise ret[1]
 
 
-Timer = TimedProcess
+# Default timer. Thread-based: forking a multithreaded process can deadlock the child (Python 3.12+ warns about it)
+# and a forked child cannot change the pilot's state. Pass timer=TimedProcess explicitly when a killable worker is needed.
+Timer = TimedThread
 
 
 def timeout(seconds: int, timer: Timer = None):
@@ -228,7 +233,8 @@ def timeout(seconds: int, timer: Timer = None):
 
     Args:
         seconds: Timeout value in seconds.
-        timer: Timer class to use. Defaults to ``Timer`` (``TimedProcess``).
+        timer: Timer class to use. Defaults to ``Timer`` (``TimedThread``). On time-out, a thread-based
+            timer raises but cannot stop the wrapped function, which keeps running in a daemon thread.
 
     Raises:
         TimeoutException: If the timeout is reached before the function finishes.

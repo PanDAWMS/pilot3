@@ -85,6 +85,35 @@ class TestTimerStartMethod(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                 self.assertEqual(proc.stdout.strip().splitlines()[-1:], ['OK'], msg=proc.stdout + proc.stderr)
 
+    def test_default_timer_is_thread_based(self):
+        """timeout() without an explicit timer uses TimedThread: no fork, works for local functions, times out."""
+        self.check("""
+            import time
+            from pilot.util.auxiliary import TimeoutException
+            from pilot.util.timer import timeout, Timer, TimedProcess, TimedThread
+
+            assert Timer is TimedThread, Timer
+
+            def _fail(*args, **kwargs):
+                raise AssertionError('the default timer must not fork')
+
+            TimedProcess.run = _fail
+
+            @timeout(seconds=5)
+            def _local(x):
+                return x * 2
+
+            @timeout(seconds=1)
+            def _slow():
+                time.sleep(10)
+
+            assert _local(21) == 42
+            try:
+                _slow()
+            except TimeoutException:
+                print('OK')
+        """)
+
     def test_timedprocess_local_function(self):
         """TimedProcess runs a local (unpicklable) function and returns its result."""
         self.check("""
