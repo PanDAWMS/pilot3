@@ -102,9 +102,9 @@ STATUS_ACTIVITIES = {
     'pl': WRITE_LAN,
 }
 
-# downloaded status by URL: {url: (download time, status)}; failed downloads are cached too (as an empty
-# status), so that a slow or broken CRIC delays a stage-out only once
-_cache: dict[str, tuple[float, dict]] = {}
+# downloaded status by URL: {url: (download time, status)}; failed downloads are cached too (status None),
+# so that a slow or broken CRIC delays a stage-out only once
+_cache: dict[str, tuple[float, dict | None]] = {}
 
 
 def reset_cache() -> None:
@@ -251,39 +251,59 @@ def download(url: str, timeout: int) -> str | None:
     return None
 
 
-def get_rse_status(rses: Iterable[str] | None = None) -> dict:
-    """Return the current CRIC status of the given RSEs.
+def fetch(url: str) -> dict | None:
+    """Return the parsed status from a URL, downloaded unless a download is less than :data:`CACHE_TIME` seconds old.
 
-    The status is downloaded unless a download of the same URL is less than :data:`CACHE_TIME` seconds old.
+    Failures are cached too, so that a slow or broken CRIC delays a stage-out only once.
 
     Args:
-        rses: RSEs of interest (``None`` for all).
+        url: Status URL.
+
+    Returns:
+        Parsed status dict (see :func:`parse_rse_status`), or ``None`` if it could not be downloaded or parsed.
+    """
+    now = time.time()
+    cached = _cache.get(url)
+    if cached and now - cached[0] < CACHE_TIME:
+        return cached[1]
+
+    status = None
+    text = download(url, get_timeout())
+    if text is not None:
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            logger.warning(f'failed to parse the RSE status from {url}: {exc} (content: {text[:256]})')
+        else:
+            if isinstance(data, dict):
+                status = parse_rse_status(data)
+            else:
+                logger.warning(f'unexpected RSE status from {url}: {text[:256]}')
+    _cache[url] = (now, status)
+
+    return status
+
+
+def get_rse_status(rses: Iterable[str]) -> dict:
+    """Return the current CRIC status of the given RSEs.
+
+    If the status of any of the RSEs cannot be downloaded, no status is returned (the
+    remaining RSEs are not tried), so that the configured order is kept.
+
+    Args:
+        rses: RSEs of interest.
 
     Returns:
         Dict ``{rse: {activity: {'value': .., 'provider': .., 'reason': ..}}}``; RSEs that are fully
         available are missing, and the dict is empty when the status is not configured or not available.
     """
-    rses = list(rses) if rses is not None else None
-    url = get_status_url(rses)
-    if not url:
-        return {}
-
-    now = time.time()
-    cached = _cache.get(url)
-    if cached and now - cached[0] < CACHE_TIME:
-        status = cached[1]
-    else:
-        status = {}
-        text = download(url, get_timeout())
-        if text is not None:
-            try:
-                status = parse_rse_status(json.loads(text))
-            except ValueError as exc:
-                logger.warning(f'failed to parse the RSE status from {url}: {exc} (content: {text[:256]})')
-        _cache[url] = (now, status)
-
-    if rses is None:
-        return status
+    rses = list(rses)
+    status = {}
+    for url in get_status_urls(rses):
+        result = fetch(url)
+        if result is None:
+            return {}
+        status.update(result)
 
     return {rse: status[rse] for rse in rses if rse in status}
 

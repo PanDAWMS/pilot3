@@ -150,22 +150,31 @@ class TestUrlAndTimeout(unittest.TestCase):
         os.environ.pop(rsestatus.URL_ENV, None)
 
     @patch('pilot.info.rsestatus.config')
-    def test_config_url(self, mock_config):
+    def test_config_url_without_placeholder(self, mock_config):
         mock_config.Information.rsestatus_url = ' https://cric/api/status/?json '
-        self.assertEqual(rsestatus.get_status_url(['B', 'A']), 'https://cric/api/status/?json')
+        self.assertEqual(rsestatus.get_status_url(), 'https://cric/api/status/?json')
+        self.assertEqual(rsestatus.get_status_urls(['B', 'A']), ['https://cric/api/status/?json'])
 
     @patch('pilot.info.rsestatus.config')
     def test_env_overrides_config(self, mock_config):
         mock_config.Information.rsestatus_url = 'https://cric/api/status/?json'
         os.environ[rsestatus.URL_ENV] = ''
         self.assertEqual(rsestatus.get_status_url(), '')
+        self.assertEqual(rsestatus.get_status_urls(['A']), [])
         os.environ[rsestatus.URL_ENV] = 'https://other/?json'
         self.assertEqual(rsestatus.get_status_url(), 'https://other/?json')
 
     @patch('pilot.info.rsestatus.config')
-    def test_placeholder(self, mock_config):
-        mock_config.Information.rsestatus_url = 'https://cric/api/status/?json&rse={ddmendpoints}'
-        self.assertEqual(rsestatus.get_status_url(['B', 'A', 'B']), 'https://cric/api/status/?json&rse=A,B')
+    def test_one_url_per_rse(self, mock_config):
+        mock_config.Information.rsestatus_url = 'https://cric/api/status/?json&ddmendpoint={ddmendpoint}'
+        self.assertEqual(rsestatus.get_status_urls(['B', 'A', 'B']),
+                         ['https://cric/api/status/?json&ddmendpoint=B', 'https://cric/api/status/?json&ddmendpoint=A'])
+
+    def test_default_config_filters_by_rse(self):
+        url = rsestatus.get_status_url()
+        self.assertTrue(url.startswith('https://atlas-cric.cern.ch/api/atlas/ddmendpointstatus/query/?json'))
+        self.assertEqual(rsestatus.get_status_urls([DOWN]), [url.replace('{ddmendpoint}', DOWN)])
+        self.assertIn(f'ddmendpoint={DOWN}', rsestatus.get_status_urls([DOWN])[0])
 
     @patch('pilot.info.rsestatus.config')
     def test_timeout(self, mock_config):
@@ -213,12 +222,48 @@ class TestDownload(unittest.TestCase):
             self.assertIsNone(rsestatus.download('https://cric', 30))
 
 
-class TestGetRseStatus(_CacheTestCase):
-    """Download, caching and filtering of the status."""
+def _cric_query(url: str, _timeout: int) -> str:
+    """Fake the CRIC API: the ddmendpoint filter returns only that RSE ({} when not listed)."""
+    rse = url.split('ddmendpoint=')[1]
+    return json.dumps({rse: CRIC_DATA[rse]} if rse in CRIC_DATA else {})
+
+
+class TestGetRseStatusPerRse(_CacheTestCase):
+    """One request per RSE with the ddmendpoint filter."""
 
     def setUp(self):
         super().setUp()
-        patcher = patch('pilot.info.rsestatus.get_status_url', side_effect=lambda rses=None: 'https://cric/?json')
+        patcher = patch('pilot.info.rsestatus.get_status_url', return_value='https://cric/?json&ddmendpoint={ddmendpoint}')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @patch('pilot.info.rsestatus.download', side_effect=_cric_query)
+    def test_per_rse_and_cached(self, mock_download):
+        status = rsestatus.get_rse_status([DOWN, UP])
+        self.assertEqual(list(status), [DOWN])
+        self.assertEqual(rsestatus.get_value(status, UP, 'write_lan'), 'ON')
+        self.assertEqual([call.args[0] for call in mock_download.call_args_list],
+                         [f'https://cric/?json&ddmendpoint={DOWN}', f'https://cric/?json&ddmendpoint={UP}'])
+        rsestatus.get_rse_status([UP, DOWN])  # log stage-out right after the output: no new download
+        self.assertEqual(mock_download.call_count, 2)
+
+    @patch('pilot.info.rsestatus.download', side_effect=[None, json.dumps({})])
+    def test_failure_stops_and_keeps_order(self, mock_download):
+        self.assertEqual(rsestatus.get_rse_status([DOWN, UP]), {})
+        self.assertEqual(mock_download.call_count, 1)  # a broken CRIC delays the stage-out only once
+
+    @patch('pilot.info.rsestatus.download', return_value='["unexpected"]')
+    def test_unexpected_response(self, _mock_download):
+        with self.assertLogs('pilot.info.rsestatus', level='WARNING'):
+            self.assertEqual(rsestatus.get_rse_status([DOWN]), {})
+
+
+class TestGetRseStatus(_CacheTestCase):
+    """Download, caching and filtering of the status (single URL for all RSEs)."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch('pilot.info.rsestatus.get_status_url', return_value='https://cric/?json')
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -228,9 +273,8 @@ class TestGetRseStatus(_CacheTestCase):
         self.assertEqual(list(status), [DOWN])
         self.assertEqual(rsestatus.get_value(status, DOWN, 'write_lan'), 'OFF')
         self.assertEqual(rsestatus.get_value(status, UP, 'write_lan'), 'ON')
-        rsestatus.get_rse_status(['CERN-PROD_TRIG-DAQ'])  # output then log stage-out: one download
-        self.assertEqual(mock_download.call_count, 1)
-        self.assertEqual(len(rsestatus.get_rse_status()), 4)
+        self.assertEqual(list(rsestatus.get_rse_status(['CERN-PROD_TRIG-DAQ'])), ['CERN-PROD_TRIG-DAQ'])
+        self.assertEqual(mock_download.call_count, 1)  # output then log stage-out: one download
 
     @patch('pilot.info.rsestatus.time')
     @patch('pilot.info.rsestatus.download', return_value=json.dumps(CRIC_DATA))
