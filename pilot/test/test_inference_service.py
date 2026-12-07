@@ -31,7 +31,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from arguments import get_args
 from pilot.control.payloads import eventservice, generic
 from pilot.info import InfoService, JobData, JobInfoProvider
 from pilot.info.extinfo import ExtInfoProvider
@@ -206,26 +205,6 @@ class TestJobActivation(unittest.TestCase):
         self.assertTrue(JobData({'use_iaas': True}, use_kmap=False).use_iaas)
 
 
-class TestValidationArguments(unittest.TestCase):
-    """The developer option belongs to Pilot startup and is queue-scoped."""
-
-    def test_launch_option(self):
-        """Default is disabled; matching ATLAS queue is accepted."""
-        base = ['pilot.py', '--pilot-user', 'atlas', '--queue', QUEUE]
-        with patch.object(sys, 'argv', base):
-            self.assertIsNone(get_args().iaas_validation_queue)
-        with patch.object(sys, 'argv', base + ['--iaas-validation-queue', QUEUE]):
-            self.assertEqual(get_args().iaas_validation_queue, QUEUE)
-
-    def test_launch_option_rejects_mismatch(self):
-        """Reject wrong queue or non-ATLAS pilot before initialization."""
-        for user, scope in (('atlas', 'OTHER'), ('generic', QUEUE)):
-            argv = ['pilot.py', '--pilot-user', user, '--queue', QUEUE, '--iaas-validation-queue', scope]
-            with patch.object(sys, 'argv', argv), patch('sys.stderr'), self.assertRaises(SystemExit) as error:
-                get_args()
-            self.assertEqual(error.exception.code, 2)
-
-
 class TestTrustAndFiles(unittest.TestCase):
     """Drive real InfoService/JobInfoProvider merging and payload file creation."""
 
@@ -270,6 +249,71 @@ class TestTrustAndFiles(unittest.TestCase):
         """Read the generated Athena document."""
         return json.loads(self.path.read_text())
 
+    def test_worker_snapshot_logging(self):
+        """Report effective catchall activation without exposing unrelated values."""
+        secret = 'DO-NOT-LOG-CATCHALL'
+        self.external_record['catchall'] = f'other={secret},iaas_validation'
+        with self.assertLogs('pilot.info.infoservice', level='INFO') as logs:
+            self.worker.init(QUEUE, self.conf, self.ext)
+        output = '\n'.join(logs.output)
+        self.assertIn('source=external-provider (before overrides)', output)
+        self.assertIn('catchall_present=True catchall_is_string=True catchall_nonempty=True', output)
+        self.assertIn('iaas_validation=True inference_present=True inference_entries=1', output)
+        self.assertNotIn(secret, output)
+        self.external_record.pop('catchall')
+        self.external_record.pop('inference')
+        self.conf.resolve_queuedata.return_value = {QUEUE: {'catchall': 'iaas_validation'}}
+        with self.assertLogs('pilot.info.infoservice', level='INFO') as logs:
+            self.worker.init(QUEUE, self.conf, self.ext)
+        output = '\n'.join(logs.output)
+        self.assertIn('catchall_present=False catchall_is_string=False catchall_nonempty=False', output)
+        self.assertIn('iaas_validation=False inference_present=False', output)
+
+    def test_external_field_provenance_logging(self):
+        """Identify a primary queuedata catchall overriding full schedconfig."""
+        self.external_record['catchall'] = 'iaas_validation'
+        with patch.object(self.ext, 'load_queuedata', return_value={QUEUE: {'catchall': 'other=DO-NOT-LOG'}}), \
+                self.assertLogs('pilot.info', level='INFO') as logs:
+            self.worker.init(QUEUE, self.conf, self.ext)
+        output = '\n'.join(logs.output)
+        self.assertIn('field=catchall queuedata_present=True schedconfig_present=True', output)
+        self.assertIn('field=inference queuedata_present=False schedconfig_present=True', output)
+        self.assertIn('iaas_validation=False inference_present=True', output)
+        self.assertNotIn('DO-NOT-LOG', output)
+        self.assertFalse(self.worker.iaas_validation)
+
+    def test_activation_logging(self):
+        """Explain both disabled and validation-enabled job decisions at INFO."""
+        job = self.make_job({'catchall': 'iaas_validation'}, requested=None)
+        with self.assertLogs(inference.logger, level='INFO') as logs:
+            self.assertFalse(inference.prepare_job_inference(job))
+        output = '\n'.join(logs.output)
+        self.assertIn('useIaaS=False iaas_validation=False', output)
+        self.assertIn('IaaS configuration skipped: neither useIaaS nor trusted PQ catchall', output)
+        self.external_record['catchall'] = 'iaas_validation'
+        self.worker.init(QUEUE, self.conf, self.ext)
+        with self.assertLogs(inference.logger, level='INFO') as logs:
+            self.assertTrue(inference.prepare_job_inference(job))
+        output = '\n'.join(logs.output)
+        self.assertIn('useIaaS=False iaas_validation=True', output)
+        self.assertIn('validation_required=True', output)
+        self.assertIn(f'prepared {self.path}', output)
+        self.assertIn('use_ssl=False, authentication_method=none', output)
+        self.assertEqual(self.read(), EXPECTED)
+
+    def test_validation_failure_logging(self):
+        """Give an explicit non-secret diagnostic when strict validation blocks launch."""
+        self.external_record['catchall'] = 'iaas_validation'
+        self.external_record['inference'] = [dict(CRIC_GOEGRID, endpoint='DO-NOT-LOG:invalid')]
+        self.worker.init(QUEUE, self.conf, self.ext)
+        with self.assertLogs(inference.logger, level='ERROR') as logs, \
+                self.assertRaises(inference.InferenceConfigurationError):
+            inference.prepare_job_inference(self.make_job(requested=False))
+        output = '\n'.join(logs.output)
+        self.assertIn('IaaS validation failed; payload launch blocked: invalid inference endpoint port', output)
+        self.assertNotIn('DO-NOT-LOG', output)
+        self.assertFalse(self.path.exists())
+
     def test_disabled_jobs_ignore_queue_and_job_overrides(self):
         """Ordinary jobs neither resolve service metadata nor leave a stale JSON."""
         for requested in (None, False, 'true', 1):
@@ -303,24 +347,55 @@ class TestTrustAndFiles(unittest.TestCase):
         self.assertTrue(self.read()['inference_service']['use_ssl'])
 
     def test_developer_validation_gate(self):
-        """Only worker launch policy bypasses useIaaS, and reinitialization clears it."""
-        job = self.make_job({'iaas_validation': True, 'iaas_validation_queue': QUEUE, 'inference': [MWT2]}, requested=False)
+        """Only external worker PQ policy bypasses useIaaS, and reinitialization clears it."""
+        job = self.make_job({'catchall': 'iaas_validation', 'iaas_validation': True, 'inference': [MWT2]}, requested=False)
+        self.assertEqual(job.infosys.queuedata.catchall, 'iaas_validation')
         with patch.dict(os.environ, {'PILOT_IAAS_VALIDATION': 'true', 'PILOT_IAAS_VALIDATION_QUEUE': QUEUE}):
             self.assertFalse(inference.prepare_job_inference(job))
-        self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=True)
+        self.external_record['catchall'] = 'other=1, iaas_validation ,per_core_attr'
+        self.worker.init(QUEUE, self.conf, self.ext)
+        self.assertTrue(self.worker.iaas_validation)
+        job = self.make_job({'catchall': '', 'inference': [MWT2]}, requested=False)
         self.assertTrue(inference.prepare_job_inference(job))
         self.assertEqual(self.read(), EXPECTED)
         self.assertFalse(job.infosys.iaas_validation)
+        self.external_record.pop('catchall')
+        self.assertTrue(self.worker.iaas_validation)  # worker snapshot is not live mutable metadata
         self.worker.init(QUEUE, self.conf, self.ext)
         self.assertFalse(inference.prepare_job_inference(job))
         self.assertFalse(self.path.exists())
 
+    def test_validation_catchall_matching(self):
+        """Only a standalone comma-separated flag activates validation."""
+        cases = ('', None, [], True, 'iaas_validation=false', 'iaas_validation=true', 'not_iaas_validation',
+                 'iaas_validation_extra', 'other=iaas_validation', "other='a,iaas_validation,b'", "iaas_validation,other='unclosed")
+        for catchall in cases:
+            with self.subTest(catchall=catchall):
+                self.external_record['catchall'] = catchall
+                self.worker.init(QUEUE, self.conf, self.ext)
+                self.assertFalse(self.worker.iaas_validation)
+        for catchall in ('iaas_validation', 'other=1, iaas_validation', "other='a,b',iaas_validation"):
+            with self.subTest(catchall=catchall):
+                self.external_record['catchall'] = catchall
+                self.worker.init(QUEUE, self.conf, self.ext)
+                self.assertTrue(self.worker.iaas_validation)
+
     def test_job_provider_cannot_enable_validation(self):
-        """Even an explicit flag on a job-specific InfoService is ignored."""
+        """Job-specific InfoService cannot establish a trusted validation policy."""
+        self.external_record['catchall'] = 'iaas_validation'
         job = self.make_job(requested=False)
-        job.infosys.init(QUEUE, self.conf, self.ext, JobInfoProvider(job), iaas_validation=True)
         self.assertFalse(job.infosys.iaas_validation)
         self.assertFalse(inference.prepare_job_inference(job))
+
+    def test_config_provider_cannot_change_validation(self):
+        """Merged configuration overrides cannot enable or suppress external PQ policy."""
+        self.conf.resolve_queuedata.return_value = {QUEUE: {'catchall': 'iaas_validation'}}
+        self.worker.init(QUEUE, self.conf, self.ext)
+        self.assertFalse(self.worker.iaas_validation)
+        self.external_record['catchall'] = 'iaas_validation'
+        self.conf.resolve_queuedata.return_value = {QUEUE: {'catchall': 'other'}}
+        self.worker.init(QUEUE, self.conf, self.ext)
+        self.assertTrue(self.worker.iaas_validation)
 
     def test_validation_fails_before_launch(self):
         """Missing, malformed or authenticated services must prevent payload execution."""
@@ -328,7 +403,8 @@ class TestTrustAndFiles(unittest.TestCase):
         executor = generic.Executor(Mock(), job, None, None, Mock())
         for records in ([], [dict(CRIC_GOEGRID, auth=['use_ssl'], use_ssl=False)], [MWT2]):
             self.external_record['inference'] = records
-            self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=True)
+            self.external_record['catchall'] = 'iaas_validation'
+            self.worker.init(QUEUE, self.conf, self.ext)
             self.path.write_text('stale')
             with patch.dict(os.environ, {'PILOT_USER': 'atlas'}), patch.object(executor, 'pre_payload'), \
                     patch.object(generic, 'execute') as execute:
@@ -340,7 +416,8 @@ class TestTrustAndFiles(unittest.TestCase):
 
     def test_validation_queue_mismatch(self):
         """A job cannot bypass queue provenance even during validation."""
-        self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=True)
+        self.external_record['catchall'] = 'iaas_validation'
+        self.worker.init(QUEUE, self.conf, self.ext)
         job = self.make_job(requested=False)
         job.infosys.pandaqueue = 'OTHER'
         self.path.write_text('stale')
@@ -351,7 +428,8 @@ class TestTrustAndFiles(unittest.TestCase):
     def test_validation_eventservice_failure(self):
         """Event Service cannot start its executor after a validation failure."""
         self.external_record['inference'] = []
-        self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=True)
+        self.external_record['catchall'] = 'iaas_validation'
+        self.worker.init(QUEUE, self.conf, self.ext)
         job = self.make_job(requested=False)
         executor = eventservice.Executor(Mock(), job, None, None, Mock())
         with patch.dict(os.environ, {'PILOT_USER': 'atlas'}), patch.object(executor, 'pre_setup'), \
@@ -494,6 +572,8 @@ class TestTrustAndFiles(unittest.TestCase):
 
     def test_generic_plugin_unchanged(self):
         """Non-ATLAS payloads do not touch the reserved name."""
+        self.external_record['catchall'] = 'iaas_validation'
+        self.worker.init(QUEUE, self.conf, self.ext)
         self.path.write_text('generic job file')
         with patch.dict(os.environ, {'PILOT_USER': 'generic'}):
             self.assertFalse(generic.Executor.prepare_payload_inference(self.make_job()))
@@ -520,7 +600,8 @@ class TestTrustAndFiles(unittest.TestCase):
     def test_native_payload_reads_json_at_launch(self):
         """Actual subprocess in job CWD sees the JSON via the real run_payload path."""
         for validation in (False, True):
-            self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=validation)
+            self.external_record['catchall'] = 'iaas_validation' if validation else ''
+            self.worker.init(QUEUE, self.conf, self.ext)
             job = self.make_job(requested=not validation)
             job.imagename = ''
             job.usecontainer = False

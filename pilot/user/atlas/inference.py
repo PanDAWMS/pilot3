@@ -185,6 +185,7 @@ def _unavailable(path: str, reason: str, required: bool) -> bool:
     """Remove stale configuration and apply the requested failure policy."""
     _remove_inference_file(path)
     if required:
+        logger.error('IaaS validation failed; payload launch blocked: %s', reason)
         raise InferenceConfigurationError(f'IaaS validation requires a usable inference service: {reason}')
     logger.warning('IaaS requested but %s; continuing without IaaS', reason)
     return False
@@ -219,7 +220,8 @@ def prepare_inference_file(workdir: str, metadata: dict, required: bool = False)
     finally:
         if temp_path is not None:
             os.unlink(temp_path)
-    logger.info('prepared %s for %s inference service', FILENAME, service.type)
+    logger.info('prepared %s for %s inference service (use_ssl=%s, authentication_method=%s)',
+                path, service.type, service.use_ssl, service.authentication_method)
     return True
 
 
@@ -231,11 +233,16 @@ def prepare_job_inference(job: Any) -> bool:
            for field in ('indata', 'outdata', 'logdata') for fspec in (getattr(job, field, None) or [])):
         raise OSError('reserved inference configuration filename conflicts with job file')
     validation = infosys.iaas_validation
+    requested = getattr(job, 'use_iaas', False) is True
+    logger.info('IaaS job activation: job=%s queue=%s useIaaS=%s iaas_validation=%s',
+                getattr(job, 'jobid', ''), infosys.pandaqueue, requested, validation)
     if validation:
         logger.info('developer IaaS validation mode enabled for worker queue')
-    if not validation and getattr(job, 'use_iaas', False) is not True:
+    if not validation and not requested:
         _remove_inference_file(os.path.join(job.workdir, FILENAME))
+        logger.info('IaaS configuration skipped: neither useIaaS nor trusted PQ catchall iaas_validation is enabled')
         return False
+    logger.info('IaaS configuration requested: resolving trusted worker queue metadata (validation_required=%s)', validation)
     try:
         metadata = infosys.get_inference_metadata(getattr(getattr(job, 'infosys', None), 'pandaqueue', None))
     except ValueError:

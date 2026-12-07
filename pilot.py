@@ -167,8 +167,8 @@ def main() -> int:  # noqa: C901
 
     # initialize InfoService
     try:
-        infosys.init(args.queue, iaas_validation=args.iaas_validation_queue is not None)
-        if infosys.iaas_validation:
+        infosys.init(args.queue)
+        if args.pilot_user.lower() == "atlas" and infosys.iaas_validation:
             logger.warning("DEVELOPER IaaS validation enabled for all jobs on this worker queue")
         pilot_cache.queuedata = infosys.queuedata
         pilot_cache.harvester_submitmode = args.harvester_submitmode.lower()
