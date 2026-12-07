@@ -31,7 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from pilot.control.payloads import generic
+from pilot.control.payloads import eventservice, generic
 from pilot.info import InfoService, JobData, JobInfoProvider
 from pilot.info.extinfo import ExtInfoProvider
 from pilot.test.test_alrb_cont_chome import _make_job
@@ -45,7 +45,10 @@ GOEGRID = {'flavour': 'Triton', 'name': 'GoeGrid-Inference', 'endpoint': '10.255
 MWT2 = {'flavour': 'Triton', 'endpoint': 'triton.af.uchicago.edu', 'port': 443,
         'use_ssl': True, 'auth': ['token']}
 EXPECTED = {'schema_version': 1, 'inference_service': {
-    'type': 'triton', 'endpoint': '10.255.1.95', 'port': 8001, 'use_ssl': False, 'timeout': 0.0}}
+    'type': 'triton', 'endpoint': '10.255.1.95', 'port': 8001, 'use_ssl': False, 'timeout': 0.0,
+    'authentication_method': 'none'}}
+# Reconstructed from Baida's 4 December report, not a byte-for-byte CRIC export.
+CRIC_GOEGRID = {'flavour': 'Triton', 'endpoint': '10.255.1.95:8001', 'auth': []}
 
 
 def metadata(service):
@@ -59,6 +62,41 @@ class TestResolver(unittest.TestCase):
     def test_exact_baseline(self):
         """Normalize the complete unauthenticated GoeGrid fixture."""
         self.assertEqual(inference.resolve_inference_service(metadata(GOEGRID)).as_athena_json(), EXPECTED)
+
+    def test_combined_endpoint(self):
+        """Normalize combined DNS/IPv4 endpoints without a separate port."""
+        for host in ('10.255.1.95', 'inference.example'):
+            for explicit_port in ({}, {'port': 8001}):
+                service = dict(GOEGRID, endpoint=host + ':8001')
+                service.pop('port')
+                service.update(explicit_port)
+                resolved = inference.resolve_inference_service(metadata(service))
+                self.assertEqual((resolved.endpoint, resolved.port), (host, 8001))
+                self.assertEqual(resolved.as_athena_json()['inference_service']['authentication_method'], 'none')
+
+    def test_combined_endpoint_invalid(self):
+        """Reject conflicting ports, URLs, credentials, malformed ports and IPv6."""
+        cases = ('host:', 'host:0', 'host:65536', 'host:-1', 'host:8.0', 'host: 8001', 'host:８００１',
+                 'host:8001/path', 'https://host:8001', 'user@host:8001', '[::1]:8001', 'host:8001:8001')
+        for endpoint in cases:
+            service = dict(GOEGRID, endpoint=endpoint)
+            service.pop('port')
+            with self.subTest(endpoint=endpoint), self.assertRaises(inference.InferenceConfigurationError):
+                inference.resolve_inference_service(metadata(service))
+        for port in (443, '8001', True, None, 8001.0):
+            service = dict(GOEGRID, endpoint='host:8001', port=port)
+            with self.subTest(port=port), self.assertRaisesRegex(inference.InferenceConfigurationError, 'conflicting'):
+                inference.resolve_inference_service(metadata(service))
+
+    def test_cric_reported_shape(self):
+        """The reported legacy CRIC shape still requires explicit TLS and auth policy."""
+        with self.assertRaisesRegex(inference.InferenceConfigurationError, 'use_ssl'):
+            inference.resolve_inference_service(metadata(CRIC_GOEGRID))
+        with self.assertRaisesRegex(inference.InferenceConfigurationError, 'authentication'):
+            inference.resolve_inference_service(metadata(dict(CRIC_GOEGRID, use_ssl=False)))
+        for auth_policy in ({'auth': ['none']}, {'authentication_method': 'none'}):
+            service = dict(CRIC_GOEGRID, use_ssl=False, **auth_policy)
+            self.assertEqual(inference.resolve_inference_service(metadata(service)).as_athena_json(), EXPECTED)
 
     def test_no_service(self):
         """Both missing association and explicit empty list mean no advertised service."""
@@ -114,6 +152,29 @@ class TestResolver(unittest.TestCase):
                     inference.resolve_inference_service(metadata(dict(GOEGRID, **{field: value})))
 
 
+class TestJobActivation(unittest.TestCase):
+    """The server job definition, not arbitrary job parameters, requests IaaS."""
+
+    def test_strict_server_boolean(self):
+        """Only a literal boolean true activates IaaS; absent means disabled."""
+        self.assertFalse(JobData({}).use_iaas)
+        self.assertTrue(JobData({'useIaaS': True}).use_iaas)
+        self.assertFalse(JobData({'useIaaS': False}).use_iaas)
+        for raw in ('true', 'false', 1, 0, None, [], {}, 'DO-NOT-LOG'):
+            with self.subTest(raw=raw), self.assertLogs('pilot.info.jobdata', level='WARNING') as logs:
+                self.assertFalse(JobData({'useIaaS': raw}).use_iaas)
+            self.assertIn('expected boolean', '\n'.join(logs.output))
+            self.assertNotIn('DO-NOT-LOG', '\n'.join(logs.output))
+
+    def test_reload_resets_activation(self):
+        """Reloading data never retains an earlier job's true setting."""
+        job = JobData({'useIaaS': True})
+        job.load({})
+        self.assertFalse(job.use_iaas)
+        self.assertFalse(JobData({'use_iaas': True}).use_iaas)
+        self.assertTrue(JobData({'use_iaas': True}, use_kmap=False).use_iaas)
+
+
 class TestTrustAndFiles(unittest.TestCase):
     """Drive real InfoService/JobInfoProvider merging and payload file creation."""
 
@@ -142,10 +203,13 @@ class TestTrustAndFiles(unittest.TestCase):
         scope.start()
         self.addCleanup(scope.stop)
 
-    def make_job(self, override=None):
+    def make_job(self, override=None, requested=True):
         """Use actual JobData parsing of --overwriteQueueData, not manual injection."""
         params = '--overwriteQueueData ' + shlex.quote(repr(override or {}))
-        job = JobData({'jobPars': params})
+        data = {'jobPars': params}
+        if requested is not None:
+            data['useIaaS'] = requested
+        job = JobData(data)
         job.workdir = str(self.workdir)
         job.infosys = InfoService()
         job.infosys.init(QUEUE, self.conf, self.ext, JobInfoProvider(job))
@@ -154,6 +218,40 @@ class TestTrustAndFiles(unittest.TestCase):
     def read(self):
         """Read the generated Athena document."""
         return json.loads(self.path.read_text())
+
+    def test_disabled_jobs_ignore_queue_and_job_overrides(self):
+        """Ordinary jobs neither resolve service metadata nor leave a stale JSON."""
+        for requested in (None, False, 'true', 1):
+            job = self.make_job({'useIaaS': True, 'use_iaas': True, 'inference': [GOEGRID]}, requested=requested)
+            self.path.write_text('stale')
+            with patch.object(self.worker, 'get_inference_metadata') as resolve:
+                self.assertFalse(inference.prepare_job_inference(job))
+                resolve.assert_not_called()
+            self.assertFalse(self.path.exists())
+
+    def test_disabled_symlink_not_followed(self):
+        """Disabling IaaS unlinks only the reserved path, not its target."""
+        target = self.workdir / 'target'
+        target.write_text('unchanged')
+        self.path.symlink_to(target)
+        self.assertFalse(inference.prepare_job_inference(self.make_job(requested=False)))
+        self.assertFalse(self.path.is_symlink())
+        self.assertEqual(target.read_text(), 'unchanged')
+
+    def test_requested_legacy_cric_fixture(self):
+        """Use actual worker queue resolution with the reported CRIC format."""
+        self.external_record['inference'] = [dict(CRIC_GOEGRID)]
+        self.worker.init(QUEUE, self.conf, self.ext)
+        job = self.make_job()
+        self.path.write_text('stale')
+        with self.assertLogs(inference.logger, level='WARNING') as logs:
+            self.assertFalse(inference.prepare_job_inference(job))
+        self.assertIn('use_ssl', '\n'.join(logs.output))
+        self.assertFalse(self.path.exists())
+        self.external_record['inference'] = [dict(CRIC_GOEGRID, use_ssl=False, auth=['none'])]
+        self.worker.init(QUEUE, self.conf, self.ext)
+        self.assertTrue(inference.prepare_job_inference(job))
+        self.assertEqual(self.read(), EXPECTED)
 
     def test_hostile_job_override_and_cache_mutation(self):
         """Job parameters and later external cache changes cannot change the startup snapshot."""
@@ -174,7 +272,9 @@ class TestTrustAndFiles(unittest.TestCase):
         self.worker.init(QUEUE, self.conf, self.ext)
         job = self.make_job(metadata(GOEGRID))
         self.path.write_text('stale')
-        self.assertFalse(inference.prepare_job_inference(job))
+        with self.assertLogs(inference.logger, level='WARNING') as logs:
+            self.assertFalse(inference.prepare_job_inference(job))
+        self.assertIn('IaaS requested but no inference service', '\n'.join(logs.output))
         self.assertFalse(self.path.exists())
 
     def test_authenticated_service_cannot_be_downgraded(self):
@@ -226,6 +326,12 @@ class TestTrustAndFiles(unittest.TestCase):
         self.assertTrue(inference.prepare_job_inference(job))
         second = second_dir / inference.FILENAME
         self.assertEqual(json.loads(second.read_text()), EXPECTED)
+        job.use_iaas = False
+        self.assertFalse(inference.prepare_job_inference(job))
+        self.assertFalse(second.exists())
+        self.assertTrue(inference.prepare_job_inference(self.make_job()))
+        job.use_iaas = True
+        self.assertTrue(inference.prepare_job_inference(job))
         self.external_record.pop('inference')
         self.worker.init(QUEUE, self.conf, self.ext)
         self.assertFalse(inference.prepare_job_inference(job))
@@ -282,6 +388,24 @@ class TestTrustAndFiles(unittest.TestCase):
             self.assertFalse(generic.Executor.prepare_payload_inference(self.make_job()))
         self.assertEqual(self.path.read_text(), 'generic job file')
 
+    def test_eventservice_activation_before_start(self):
+        """The ES executor uses the same activation gate before WorkExecutor.start()."""
+        for requested in (True, False):
+            job = self.make_job(requested=requested)
+            executor = eventservice.Executor(Mock(), job, None, None, Mock())
+            with patch.dict(os.environ, {'PILOT_USER': 'atlas'}), patch.object(executor, 'pre_setup'), \
+                    patch.object(executor, 'post_setup'), patch.object(executor, 'utility_before_payload'), \
+                    patch.object(executor, 'utility_with_payload'), patch.object(executor, 'get_executor_type'), \
+                    patch.object(executor, 'utility_after_payload_started'), \
+                    patch('pilot.user.atlas.common.get_payload_command', return_value='/bin/true'), \
+                    patch.object(eventservice, 'WorkExecutor') as work:
+                work.return_value.get_pid.return_value = None
+                work.return_value.start.side_effect = lambda: self.assertEqual(self.path.exists(), requested)
+                self.assertIs(executor.run_payload(job, '', None, None), work.return_value)
+                work.return_value.start.assert_called_once()
+            if requested:
+                self.assertEqual(self.read(), EXPECTED)
+
     def test_native_payload_reads_json_at_launch(self):
         """Actual subprocess in job CWD sees the JSON via the real run_payload path."""
         job = self.make_job()
@@ -289,7 +413,9 @@ class TestTrustAndFiles(unittest.TestCase):
         job.usecontainer = False
         job.state = 'starting'
         executor = generic.Executor(Mock(), job, None, None, Mock())
-        reader = 'import json; d=json.load(open("inference_service.json")); assert d["inference_service"]["port"]==8001'
+        reader = ('import json; d=json.load(open("inference_service.json")); '
+                  'assert d["inference_service"]["port"]==8001; '
+                  'assert d["inference_service"]["authentication_method"]=="none"')
         command = shlex.quote(sys.executable) + ' -c ' + shlex.quote(reader)
         with patch.dict(os.environ, {'PILOT_USER': 'atlas'}), patch.object(executor, 'pre_payload'), \
                 patch.object(executor, 'utility_after_payload_started'), patch.object(generic, 'set_pilot_state'), \
@@ -298,6 +424,24 @@ class TestTrustAndFiles(unittest.TestCase):
             self.assertIsNotNone(proc)
             self.assertEqual(proc.wait(timeout=10), 0)
         self.assertEqual(self.read(), EXPECTED)
+
+    def test_native_disabled_payload_has_no_json(self):
+        """Ordinary native jobs launch normally and cannot inherit an IaaS file."""
+        job = self.make_job(requested=False)
+        job.imagename = ''
+        job.usecontainer = False
+        job.state = 'starting'
+        self.path.write_text('stale')
+        executor = generic.Executor(Mock(), job, None, None, Mock())
+        reader = 'import os; assert not os.path.lexists("inference_service.json")'
+        command = shlex.quote(sys.executable) + ' -c ' + shlex.quote(reader)
+        with patch.dict(os.environ, {'PILOT_USER': 'atlas'}), patch.object(executor, 'pre_payload'), \
+                patch.object(executor, 'utility_after_payload_started'), patch.object(generic, 'set_pilot_state'), \
+                patch.object(generic.pilot_cache, 'use_cgroups', False):
+            proc = executor.run_payload(job, command, None, None)
+            self.assertIsNotNone(proc)
+            self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertFalse(self.path.exists())
 
 
 class TestContainerHandoff(unittest.TestCase):

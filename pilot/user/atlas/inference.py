@@ -50,12 +50,13 @@ class InferenceService:
     authentication_method: str
 
     def as_athena_json(self) -> dict:
-        """Serialize the agreed baseline only; authenticated services require P3."""
+        """Serialize the Athena configuration; authenticated services require P3."""
         if self.authentication_method != 'none':
             raise InferenceConfigurationError('authenticated inference requires ATLASPANDA-1730')
         return {'schema_version': 1, 'inference_service': {
             'type': self.type, 'endpoint': self.endpoint, 'port': self.port,
-            'use_ssl': self.use_ssl, 'timeout': self.timeout}}
+            'use_ssl': self.use_ssl, 'timeout': self.timeout,
+            'authentication_method': self.authentication_method}}
 
 
 def _valid_endpoint(value: Any) -> bool:
@@ -70,6 +71,27 @@ def _valid_endpoint(value: Any) -> bool:
             return False
         return all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
                    for label in value.rstrip('.').split('.')) and not value.endswith('..')
+
+
+def _resolve_endpoint(service: dict) -> tuple[str, int]:
+    """Normalize a bare host plus port, or CRIC's host:port format."""
+    endpoint = service.get('endpoint')
+    if not isinstance(endpoint, str):
+        raise InferenceConfigurationError('inference endpoint must be a DNS name or IPv4 address')
+    port = service.get('port')
+    if ':' in endpoint:
+        endpoint, _, embedded = endpoint.partition(':')
+        if not re.fullmatch(r'[0-9]{1,5}', embedded):
+            raise InferenceConfigurationError('invalid inference endpoint port')
+        embedded_port = int(embedded)
+        if 'port' in service and (type(port) is not int or port != embedded_port):
+            raise InferenceConfigurationError('conflicting inference endpoint and explicit port')
+        port = embedded_port
+    if not _valid_endpoint(endpoint):
+        raise InferenceConfigurationError('inference endpoint must be a bare DNS name or IPv4 address')
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise InferenceConfigurationError('inference port must be an integer in 1..65535')
+    return endpoint, port
 
 
 def resolve_inference_service(metadata: dict) -> Optional[InferenceService]:
@@ -93,12 +115,7 @@ def resolve_inference_service(metadata: dict) -> Optional[InferenceService]:
     flavour = service.get('flavour')
     if not isinstance(flavour, str) or flavour.lower() != 'triton':
         raise InferenceConfigurationError('unsupported inference service flavour')
-    endpoint = service.get('endpoint')
-    if not _valid_endpoint(endpoint):
-        raise InferenceConfigurationError('inference endpoint must be a bare DNS name or IPv4 address')
-    port = service.get('port')
-    if type(port) is not int or not 1 <= port <= 65535:
-        raise InferenceConfigurationError('inference port must be an integer in 1..65535')
+    endpoint, port = _resolve_endpoint(service)
     use_ssl = service.get('use_ssl')
     if type(use_ssl) is not bool:
         raise InferenceConfigurationError('inference use_ssl must be an explicit boolean')
@@ -128,25 +145,32 @@ def _resolve_authentication_method(service: dict) -> str:
     return method
 
 
+def _remove_inference_file(path: str) -> None:
+    """Remove a reserved stale file without following a staged symlink."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
 def prepare_inference_file(workdir: str, metadata: dict) -> bool:
     """Replace the reserved per-job file atomically, or remove it on fallback.
 
-    Invalid or unavailable services are diagnosed without blocking ordinary jobs.
+    Invalid or unavailable services are diagnosed; the existing fallback policy
+    is retained until the behavior for explicitly requested IaaS is agreed.
     I/O failures propagate: a stale or partially prepared file must not be used.
     """
     path = os.path.join(workdir, FILENAME)
     try:
         service = resolve_inference_service(metadata)
+        if service is None:
+            logger.warning('IaaS requested but no inference service is configured for the worker queue; continuing without IaaS')
         document = service.as_athena_json() if service is not None else None
     except InferenceConfigurationError as exc:
-        logger.warning('inference service not configured for payload: %s', exc)
+        logger.warning('IaaS requested but inference service not configured for payload: %s; continuing without IaaS', exc)
         document = None
     if document is None:
-        # Unlink rather than open an existing file: do not follow a staged symlink.
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+        _remove_inference_file(path)
         return False
     temp_path = None
     try:
@@ -168,15 +192,19 @@ def prepare_inference_file(workdir: str, metadata: dict) -> bool:
 
 
 def prepare_job_inference(job: Any) -> bool:
-    """Prepare configuration using the worker queue, not job-derived queuedata."""
+    """Prepare configuration only for requested jobs using trusted worker metadata."""
     # The filename is reserved by the Pilot/Athena interface. Never delete or
     # overwrite an explicitly declared job input/output with that name.
     if any(getattr(fspec, 'lfn', None) == FILENAME
            for field in ('indata', 'outdata', 'logdata') for fspec in (getattr(job, field, None) or [])):
         raise OSError('reserved inference configuration filename conflicts with job file')
+    if getattr(job, 'use_iaas', False) is not True:
+        _remove_inference_file(os.path.join(job.workdir, FILENAME))
+        return False
     try:
         metadata = infosys.get_inference_metadata(getattr(getattr(job, 'infosys', None), 'pandaqueue', None))
     except ValueError:
-        logger.warning('inference service not configured: worker queue provenance unavailable')
-        metadata = {}
+        logger.warning('IaaS requested but worker queue provenance is unavailable; continuing without IaaS')
+        _remove_inference_file(os.path.join(job.workdir, FILENAME))
+        return False
     return prepare_inference_file(job.workdir, metadata)

@@ -168,6 +168,7 @@ class JobData(BaseData):
     # coprocess = {u'args': u'coprocess', u'command': u'echo'}
     containeroptions = {}          #
     use_vp = False                    # True for VP jobs
+    use_iaas = False                  # True only for an explicit boolean job instruction
     maxwalltime = 0                 # maxWalltime in s
     dask_scheduler_ip = ''        # enhanced job definition for Dask jobs
     jupyter_session_ip = ''        # enhanced job definition for Dask jobs
@@ -591,6 +592,13 @@ class JobData(BaseData):
             'resourcetype': 'resource_type'
         } if use_kmap else {}
 
+        # Do not use BaseData.clean_boolean here: it accepts strings and numbers.
+        # Only the top-level job definition may request IaaS, not job parameters.
+        iaas_key = 'useIaaS' if use_kmap else 'use_iaas'
+        raw_iaas = data.get(iaas_key, False)
+        self.use_iaas = raw_iaas is True
+        if type(raw_iaas) is not bool:
+            logger.warning('invalid useIaaS job attribute: expected boolean; IaaS disabled')
         self._load_data(data, kmap)
 
     def is_analysis(self) -> bool:  ## if it's experiment specific logic then it could be isolated into extended JobDataATLAS class
