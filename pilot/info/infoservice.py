@@ -35,6 +35,7 @@ in a unified structured way via provided high-level API.
 import inspect
 import logging
 import traceback
+from copy import deepcopy
 from typing import Any
 
 from pilot.common.exception import PilotException, NotDefined, QueuedataFailure
@@ -95,6 +96,7 @@ class InfoService:
     def __init__(self):
         """Init class instance."""
         self.pandaqueue = None
+        self._inference_metadata = {}  # external queue snapshot, never populated by job overrides
         self.queuedata = None   ## cache instance of QueueData for PandaQueue settings
         self.queues_info = {}    ## cache of QueueData objects for PandaQueue settings
         self.storages_info = {}   ## cache of QueueData objects for DDMEndpoint settings
@@ -121,6 +123,7 @@ class InfoService:
         self.jobinfo = jobinfo  # or JobInfoProvider()
         self.extinfo = extinfo or ExtInfoProvider(cache_time=self.cache_time)
         self.pandaqueue = pandaqueue
+        self._inference_metadata = {}
 
         if not self.pandaqueue:
             raise PilotException('failed to initialize InfoService: panda queue name is not set')
@@ -149,7 +152,7 @@ class InfoService:
         return inspect.stack()[1][3]
 
     @classmethod
-    def _resolve_data(cls, fname: Any, providers: Any = None, args: list = None, kwargs: dict = None, merge: bool = False) -> Any:
+    def _resolve_data(cls, fname: Any, providers: Any = None, args: list = None, kwargs: dict = None, merge: bool = False, on_result: Any = None) -> Any:
         """Resolve data by calling function `fname` of passed provider objects.
 
         Iterate over `providers`, merge data from all providers if merge is True,
@@ -162,6 +165,7 @@ class InfoService:
             args: list of arguments to be passed to function.
             kwargs: list of keyword arguments to be passed to function.
             merge: if True then merge data from all providers.
+            on_result: optional observer of a provider result before merging.
 
         Returns:
             Any: the result of first successful execution will be returned.
@@ -181,6 +185,8 @@ class InfoService:
             if callable(fcall):
                 try:
                     r = fcall(*(args or []), **(kwargs or {}))
+                    if on_result is not None:
+                        on_result(provider, r)
                     if not merge:
                         return r
                     ret = merge_dict_data(ret or {}, r or {})
@@ -204,15 +210,33 @@ class InfoService:
         cache = self.queues_info
 
         if pandaqueue not in cache:  # not found in cache: do load and initialize data
+            # Capture only the external provider response on the worker-level InfoService.
+            # Job-specific instances must never establish the inference trust boundary.
+            def capture_external(provider: Any, result: Any) -> None:
+                if self.jobinfo is None and pandaqueue == self.pandaqueue and provider is self.extinfo and isinstance(result, dict):
+                    queue = result.get(pandaqueue)
+                    if isinstance(queue, dict) and 'inference' in queue:
+                        self._inference_metadata = {'inference': deepcopy(queue['inference'])}
+
             # the order of providers makes the priority
             r = self._resolve_data(self.whoami(), providers=(self.confinfo, self.jobinfo, self.extinfo), args=[pandaqueue],
                                    kwargs={'schedconf_priority': self.resolve_schedconf_sources()},
-                                   merge=True)
+                                   merge=True, on_result=capture_external)
             queuedata = r.get(pandaqueue)
             if queuedata:
                 cache[pandaqueue] = QueueData(queuedata)
 
         return cache.get(pandaqueue)
+
+    def get_inference_metadata(self, pandaqueue: str) -> dict:
+        """Return a defensive copy of the worker's external inference association.
+
+        Only the initialized worker queue is eligible; do not resolve another queue
+        or consult a job-specific provider for this security-sensitive association.
+        """
+        if self.jobinfo is not None or not self.pandaqueue or pandaqueue != self.pandaqueue:
+            raise ValueError('inference metadata requires the initialized worker queue')
+        return deepcopy(self._inference_metadata)
 
     #@require_init
     def resolve_storage_data(self, ddmendpoints: list = None) -> dict:  ## high level API

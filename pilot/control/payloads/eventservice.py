@@ -82,6 +82,7 @@ class Executor(generic.Executor):
             logger.fatal("could not define payload command")
             return None
 
+        self.prepare_payload_inference(job)
         logger.info(f"payload execution command: {executable}")
 
         try:
