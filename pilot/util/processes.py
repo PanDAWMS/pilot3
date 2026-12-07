@@ -665,6 +665,32 @@ def is_process_running(process_id: int) -> bool:
         return False
 
 
+def leave_work_dir(workdir: str) -> None:
+    """Move the pilot out of a job's work directory that is about to be removed.
+
+    The Event Service executor changes the pilot's current directory to the job's
+    work directory (BaseExecutor.set_payload) and changes it back only when it
+    stops. If the work directory is removed first, the pilot is left in a deleted
+    directory, every later command fails in getcwd(), and the pilot stops after
+    its first job.
+
+    Args:
+        workdir: the job's work directory.
+    """
+    try:
+        current = os.path.realpath(os.getcwd())
+    except FileNotFoundError:
+        current = None
+    target = os.path.realpath(workdir)
+    if current is None or current == target or current.startswith(target + os.sep):
+        home = os.path.dirname(target)
+        try:
+            os.chdir(home)
+            logger.info(f'changing current dir from {current} to {home} before removing {workdir}')
+        except OSError as error:
+            logger.warning(f'could not leave {workdir} for {home}: {error}')
+
+
 def cleanup(job: JobData, args: object) -> None:
     """Cleanup called after completion of job.
 
@@ -676,6 +702,7 @@ def cleanup(job: JobData, args: object) -> None:
 
     # make sure the workdir is deleted
     if args.cleanup:
+        leave_work_dir(job.workdir)
         if remove_dir_tree(job.workdir):
             logger.info(f'removed {job.workdir}')
 
