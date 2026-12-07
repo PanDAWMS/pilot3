@@ -31,6 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from arguments import get_args
 from pilot.control.payloads import eventservice, generic
 from pilot.info import InfoService, JobData, JobInfoProvider
 from pilot.info.extinfo import ExtInfoProvider
@@ -89,14 +90,44 @@ class TestResolver(unittest.TestCase):
                 inference.resolve_inference_service(metadata(service))
 
     def test_cric_reported_shape(self):
-        """The reported legacy CRIC shape still requires explicit TLS and auth policy."""
-        with self.assertRaisesRegex(inference.InferenceConfigurationError, 'use_ssl'):
-            inference.resolve_inference_service(metadata(CRIC_GOEGRID))
-        with self.assertRaisesRegex(inference.InferenceConfigurationError, 'authentication'):
-            inference.resolve_inference_service(metadata(dict(CRIC_GOEGRID, use_ssl=False)))
-        for auth_policy in ({'auth': ['none']}, {'authentication_method': 'none'}):
-            service = dict(CRIC_GOEGRID, use_ssl=False, **auth_policy)
+        """Normalize the reported CRIC shape under the proposed auth-list convention."""
+        self.assertEqual(inference.resolve_inference_service(metadata(CRIC_GOEGRID)).as_athena_json(), EXPECTED)
+        for auth_policy in ([], ['none']):
+            service = dict(CRIC_GOEGRID, use_ssl=False, auth=auth_policy)
             self.assertEqual(inference.resolve_inference_service(metadata(service)).as_athena_json(), EXPECTED)
+
+    def test_transport_marker(self):
+        """A use_ssl marker enables TLS without becoming an authentication method."""
+        for auth in (['use_ssl'], ['none', 'use_ssl']):
+            service = inference.resolve_inference_service(metadata(dict(CRIC_GOEGRID, auth=auth)))
+            self.assertTrue(service.use_ssl)
+            self.assertEqual(service.authentication_method, 'none')
+            self.assertTrue(service.as_athena_json()['inference_service']['use_ssl'])
+        service = inference.resolve_inference_service(metadata(dict(CRIC_GOEGRID, auth=['token', 'use_ssl'])))
+        self.assertTrue(service.use_ssl)
+        self.assertEqual(service.authentication_method, 'token')
+        with self.assertRaisesRegex(inference.InferenceConfigurationError, 'ATLASPANDA-1730'):
+            service.as_athena_json()
+
+    def test_transport_conflicts(self):
+        """Reject explicit contradictions, duplicate markers and cleartext token policy."""
+        cases = ({'auth': ['use_ssl'], 'use_ssl': False}, {'auth': ['use_ssl', 'use_ssl']},
+                 {'auth': ['token']}, {'auth': ['token'], 'use_ssl': False},
+                 {'auth': [], 'authentication_method': 'token'}, {'auth': ['use_ssl'], 'authentication_method': 'token'})
+        for policy in cases:
+            with self.subTest(policy=policy), self.assertRaises(inference.InferenceConfigurationError):
+                inference.resolve_inference_service(metadata(dict(CRIC_GOEGRID, **policy)))
+        service = dict(CRIC_GOEGRID, auth=['use_ssl'], use_ssl=True)
+        self.assertTrue(inference.resolve_inference_service(metadata(service)).use_ssl)
+
+    def test_missing_policy_is_not_empty_policy(self):
+        """Missing auth must not be interpreted as a deliberately empty list."""
+        service = dict(CRIC_GOEGRID)
+        service.pop('auth')
+        with self.assertRaisesRegex(inference.InferenceConfigurationError, 'TLS policy'):
+            inference.resolve_inference_service(metadata(service))
+        with self.assertRaisesRegex(inference.InferenceConfigurationError, 'authentication'):
+            inference.resolve_inference_service(metadata(dict(service, use_ssl=False)))
 
     def test_no_service(self):
         """Both missing association and explicit empty list mean no advertised service."""
@@ -133,7 +164,7 @@ class TestResolver(unittest.TestCase):
 
     def test_missing_fields(self):
         """Current incomplete CRIC examples cannot be assumed usable."""
-        for key in ('flavour', 'endpoint', 'port', 'use_ssl', 'auth'):
+        for key in ('flavour', 'endpoint', 'port', 'auth'):
             incomplete = dict(GOEGRID)
             incomplete.pop(key)
             with self.subTest(key=key), self.assertRaises(inference.InferenceConfigurationError):
@@ -144,7 +175,7 @@ class TestResolver(unittest.TestCase):
         cases = {'flavour': ['KServe', None], 'endpoint': ['https://user:secret@host', 'host:443', 'host/path',
                  'host\nsecret', '999.1.1.1', '', 3, '::1'], 'port': [0, -1, 65536, '8001', True, 8001.0],
                  'use_ssl': ['false', 0, None], 'timeout': [-1, True, '0', float('nan'), float('inf'), 10**400],
-                 'auth': [[], None, 'none', ['token', 'x509'], ['none', 'token'], ['none', 'none'], ['bogus'], [{}]],
+                 'auth': [None, 'none', ['token', 'x509'], ['none', 'token'], ['none', 'none'], ['bogus'], [{}]],
                  'authentication_method': ['token', 'bogus', None]}
         for field, values in cases.items():
             for value in values:
@@ -173,6 +204,26 @@ class TestJobActivation(unittest.TestCase):
         self.assertFalse(job.use_iaas)
         self.assertFalse(JobData({'use_iaas': True}).use_iaas)
         self.assertTrue(JobData({'use_iaas': True}, use_kmap=False).use_iaas)
+
+
+class TestValidationArguments(unittest.TestCase):
+    """The developer option belongs to Pilot startup and is queue-scoped."""
+
+    def test_launch_option(self):
+        """Default is disabled; matching ATLAS queue is accepted."""
+        base = ['pilot.py', '--pilot-user', 'atlas', '--queue', QUEUE]
+        with patch.object(sys, 'argv', base):
+            self.assertIsNone(get_args().iaas_validation_queue)
+        with patch.object(sys, 'argv', base + ['--iaas-validation-queue', QUEUE]):
+            self.assertEqual(get_args().iaas_validation_queue, QUEUE)
+
+    def test_launch_option_rejects_mismatch(self):
+        """Reject wrong queue or non-ATLAS pilot before initialization."""
+        for user, scope in (('atlas', 'OTHER'), ('generic', QUEUE)):
+            argv = ['pilot.py', '--pilot-user', user, '--queue', QUEUE, '--iaas-validation-queue', scope]
+            with patch.object(sys, 'argv', argv), patch('sys.stderr'), self.assertRaises(SystemExit) as error:
+                get_args()
+            self.assertEqual(error.exception.code, 2)
 
 
 class TestTrustAndFiles(unittest.TestCase):
@@ -244,14 +295,74 @@ class TestTrustAndFiles(unittest.TestCase):
         self.worker.init(QUEUE, self.conf, self.ext)
         job = self.make_job()
         self.path.write_text('stale')
-        with self.assertLogs(inference.logger, level='WARNING') as logs:
-            self.assertFalse(inference.prepare_job_inference(job))
-        self.assertIn('use_ssl', '\n'.join(logs.output))
-        self.assertFalse(self.path.exists())
-        self.external_record['inference'] = [dict(CRIC_GOEGRID, use_ssl=False, auth=['none'])]
-        self.worker.init(QUEUE, self.conf, self.ext)
         self.assertTrue(inference.prepare_job_inference(job))
         self.assertEqual(self.read(), EXPECTED)
+        self.external_record['inference'] = [dict(CRIC_GOEGRID, auth=['use_ssl'])]
+        self.worker.init(QUEUE, self.conf, self.ext)
+        self.assertTrue(inference.prepare_job_inference(job))
+        self.assertTrue(self.read()['inference_service']['use_ssl'])
+
+    def test_developer_validation_gate(self):
+        """Only worker launch policy bypasses useIaaS, and reinitialization clears it."""
+        job = self.make_job({'iaas_validation': True, 'iaas_validation_queue': QUEUE, 'inference': [MWT2]}, requested=False)
+        with patch.dict(os.environ, {'PILOT_IAAS_VALIDATION': 'true', 'PILOT_IAAS_VALIDATION_QUEUE': QUEUE}):
+            self.assertFalse(inference.prepare_job_inference(job))
+        self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=True)
+        self.assertTrue(inference.prepare_job_inference(job))
+        self.assertEqual(self.read(), EXPECTED)
+        self.assertFalse(job.infosys.iaas_validation)
+        self.worker.init(QUEUE, self.conf, self.ext)
+        self.assertFalse(inference.prepare_job_inference(job))
+        self.assertFalse(self.path.exists())
+
+    def test_job_provider_cannot_enable_validation(self):
+        """Even an explicit flag on a job-specific InfoService is ignored."""
+        job = self.make_job(requested=False)
+        job.infosys.init(QUEUE, self.conf, self.ext, JobInfoProvider(job), iaas_validation=True)
+        self.assertFalse(job.infosys.iaas_validation)
+        self.assertFalse(inference.prepare_job_inference(job))
+
+    def test_validation_fails_before_launch(self):
+        """Missing, malformed or authenticated services must prevent payload execution."""
+        job = self.make_job(requested=False)
+        executor = generic.Executor(Mock(), job, None, None, Mock())
+        for records in ([], [dict(CRIC_GOEGRID, auth=['use_ssl'], use_ssl=False)], [MWT2]):
+            self.external_record['inference'] = records
+            self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=True)
+            self.path.write_text('stale')
+            with patch.dict(os.environ, {'PILOT_USER': 'atlas'}), patch.object(executor, 'pre_payload'), \
+                    patch.object(generic, 'execute') as execute:
+                with self.assertRaisesRegex(generic.InferencePreparationFailure, 'IaaS validation requires') as error:
+                    executor.run_payload(job, '/bin/true', None, None)
+                self.assertEqual(error.exception.get_error_code(), generic.errors.PAYLOADEXECUTIONFAILURE)
+                execute.assert_not_called()
+            self.assertFalse(self.path.exists())
+
+    def test_validation_queue_mismatch(self):
+        """A job cannot bypass queue provenance even during validation."""
+        self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=True)
+        job = self.make_job(requested=False)
+        job.infosys.pandaqueue = 'OTHER'
+        self.path.write_text('stale')
+        with self.assertRaisesRegex(inference.InferenceConfigurationError, 'provenance'):
+            inference.prepare_job_inference(job)
+        self.assertFalse(self.path.exists())
+
+    def test_validation_eventservice_failure(self):
+        """Event Service cannot start its executor after a validation failure."""
+        self.external_record['inference'] = []
+        self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=True)
+        job = self.make_job(requested=False)
+        executor = eventservice.Executor(Mock(), job, None, None, Mock())
+        with patch.dict(os.environ, {'PILOT_USER': 'atlas'}), patch.object(executor, 'pre_setup'), \
+                patch.object(executor, 'post_setup'), patch.object(executor, 'utility_before_payload'), \
+                patch.object(executor, 'utility_with_payload'), \
+                patch('pilot.user.atlas.common.get_payload_command', return_value='/bin/true'), \
+                patch.object(eventservice, 'WorkExecutor') as work:
+            with self.assertRaisesRegex(generic.InferencePreparationFailure, 'IaaS validation requires'):
+                executor.run_payload(job, '', None, None)
+            work.assert_not_called()
+        self.assertFalse(self.path.exists())
 
     def test_hostile_job_override_and_cache_mutation(self):
         """Job parameters and later external cache changes cannot change the startup snapshot."""
@@ -408,22 +519,24 @@ class TestTrustAndFiles(unittest.TestCase):
 
     def test_native_payload_reads_json_at_launch(self):
         """Actual subprocess in job CWD sees the JSON via the real run_payload path."""
-        job = self.make_job()
-        job.imagename = ''
-        job.usecontainer = False
-        job.state = 'starting'
-        executor = generic.Executor(Mock(), job, None, None, Mock())
-        reader = ('import json; d=json.load(open("inference_service.json")); '
-                  'assert d["inference_service"]["port"]==8001; '
-                  'assert d["inference_service"]["authentication_method"]=="none"')
-        command = shlex.quote(sys.executable) + ' -c ' + shlex.quote(reader)
-        with patch.dict(os.environ, {'PILOT_USER': 'atlas'}), patch.object(executor, 'pre_payload'), \
-                patch.object(executor, 'utility_after_payload_started'), patch.object(generic, 'set_pilot_state'), \
-                patch.object(generic.pilot_cache, 'use_cgroups', False):
-            proc = executor.run_payload(job, command, None, None)
-            self.assertIsNotNone(proc)
-            self.assertEqual(proc.wait(timeout=10), 0)
-        self.assertEqual(self.read(), EXPECTED)
+        for validation in (False, True):
+            self.worker.init(QUEUE, self.conf, self.ext, iaas_validation=validation)
+            job = self.make_job(requested=not validation)
+            job.imagename = ''
+            job.usecontainer = False
+            job.state = 'starting'
+            executor = generic.Executor(Mock(), job, None, None, Mock())
+            reader = ('import json; d=json.load(open("inference_service.json")); '
+                      'assert d["inference_service"]["port"]==8001; '
+                      'assert d["inference_service"]["authentication_method"]=="none"')
+            command = shlex.quote(sys.executable) + ' -c ' + shlex.quote(reader)
+            with patch.dict(os.environ, {'PILOT_USER': 'atlas'}), patch.object(executor, 'pre_payload'), \
+                    patch.object(executor, 'utility_after_payload_started'), patch.object(generic, 'set_pilot_state'), \
+                    patch.object(generic.pilot_cache, 'use_cgroups', False):
+                proc = executor.run_payload(job, command, None, None)
+                self.assertIsNotNone(proc)
+                self.assertEqual(proc.wait(timeout=10), 0)
+            self.assertEqual(self.read(), EXPECTED)
 
     def test_native_disabled_payload_has_no_json(self):
         """Ordinary native jobs launch normally and cannot inherit an IaaS file."""

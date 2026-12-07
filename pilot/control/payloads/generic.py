@@ -607,10 +607,12 @@ class Executor:
         """Prepare ATLAS inference configuration immediately before payload launch."""
         if os.environ.get("PILOT_USER", "generic").lower() != "atlas":
             return False
-        from pilot.user.atlas.inference import prepare_job_inference
+        from pilot.user.atlas.inference import InferenceConfigurationError, prepare_job_inference
 
         try:
             return prepare_job_inference(job)
+        except InferenceConfigurationError as exc:
+            raise InferencePreparationFailure(str(exc), code=errors.PAYLOADEXECUTIONFAILURE) from exc
         except OSError as exc:
             raise InferencePreparationFailure("could not safely prepare inference_service.json in payload workdir",
                                               code=errors.PAYLOADEXECUTIONFAILURE) from exc

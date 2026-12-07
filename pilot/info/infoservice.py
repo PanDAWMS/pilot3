@@ -96,6 +96,7 @@ class InfoService:
     def __init__(self):
         """Init class instance."""
         self.pandaqueue = None
+        self._iaas_validation = False
         self._inference_metadata = {}  # external queue snapshot, never populated by job overrides
         self.queuedata = None   ## cache instance of QueueData for PandaQueue settings
         self.queues_info = {}    ## cache of QueueData objects for PandaQueue settings
@@ -107,7 +108,7 @@ class InfoService:
         self.storage_id2ddmendpoint = {}
         self.ddmendpoint2storage_id = {}
 
-    def init(self, pandaqueue: str, confinfo: Any = None, extinfo: Any = None, jobinfo: Any = None) -> None:
+    def init(self, pandaqueue: str, confinfo: Any = None, extinfo: Any = None, jobinfo: Any = None, iaas_validation: bool = False) -> None:
         """Initialize InfoService instance.
 
         Args:
@@ -115,6 +116,7 @@ class InfoService:
             confinfo: PilotConfigProvider instance.
             extinfo: ExtInfoProvider instance.
             jobinfo: JobInfoProvider instance.
+            iaas_validation: Explicit developer launch mode for the worker, never a job override.
 
         Raises:
             PilotException: in case of error.
@@ -123,6 +125,7 @@ class InfoService:
         self.jobinfo = jobinfo  # or JobInfoProvider()
         self.extinfo = extinfo or ExtInfoProvider(cache_time=self.cache_time)
         self.pandaqueue = pandaqueue
+        self._iaas_validation = iaas_validation is True and jobinfo is None
         self._inference_metadata = {}
 
         if not self.pandaqueue:
@@ -227,6 +230,11 @@ class InfoService:
                 cache[pandaqueue] = QueueData(queuedata)
 
         return cache.get(pandaqueue)
+
+    @property
+    def iaas_validation(self) -> bool:
+        """Return the worker launch policy, not job or merged queue settings."""
+        return self._iaas_validation
 
     def get_inference_metadata(self, pandaqueue: str) -> dict:
         """Return a defensive copy of the worker's external inference association.

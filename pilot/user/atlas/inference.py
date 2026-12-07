@@ -97,8 +97,8 @@ def _resolve_endpoint(service: dict) -> tuple[str, int]:
 def resolve_inference_service(metadata: dict) -> Optional[InferenceService]:
     """Convert a trusted external PQ record into a single validated service.
 
-    The CRIC port/TLS/auth policy fields are provisional until verified against
-    deployment metadata. Never infer TLS from the port or select the first service.
+    CRIC can advertise TLS via an auth-list marker or a separate boolean.
+    Never infer TLS from the port or select the first service.
     """
     if 'inference' not in metadata:
         return None
@@ -116,30 +116,58 @@ def resolve_inference_service(metadata: dict) -> Optional[InferenceService]:
     if not isinstance(flavour, str) or flavour.lower() != 'triton':
         raise InferenceConfigurationError('unsupported inference service flavour')
     endpoint, port = _resolve_endpoint(service)
-    use_ssl = service.get('use_ssl')
-    if type(use_ssl) is not bool:
-        raise InferenceConfigurationError('inference use_ssl must be an explicit boolean')
+    auth = _authentication_entries(service)
+    use_ssl = _resolve_tls(service, auth)
     timeout = service.get('timeout', 0.0)  # agreed baseline, interpreted by Athena
     if type(timeout) not in (int, float) or not 0 <= timeout <= 1.7976931348623157e308 or not math.isfinite(timeout):
         raise InferenceConfigurationError('inference timeout must be a finite nonnegative number')
-    method = _resolve_authentication_method(service)
+    method = _resolve_authentication_method(service, auth)
+    if method == 'token' and not use_ssl:
+        raise InferenceConfigurationError('token authentication requires TLS')
     return InferenceService('triton', endpoint, port, use_ssl, float(timeout), method)
 
 
-def _resolve_authentication_method(service: dict) -> str:
-    """Validate the advertised authentication policy and select its explicit method."""
+def _authentication_entries(service: dict) -> list:
+    """Validate the CRIC authentication list, including its transport marker."""
     auth = service.get('auth', [])
-    allowed = ('none', 'token', 'x509')
+    allowed = ('none', 'token', 'x509', 'use_ssl')
     if not isinstance(auth, list) or any(not isinstance(item, str) or item not in allowed for item in auth):
         raise InferenceConfigurationError('unsupported inference authentication policy')
-    if len(set(auth)) != len(auth) or ('none' in auth and len(auth) > 1):
+    if len(set(auth)) != len(auth):
+        raise InferenceConfigurationError('duplicate inference authentication or transport entries')
+    return auth
+
+
+def _resolve_tls(service: dict, auth: list) -> bool:
+    """Resolve explicit TLS or the CRIC use_ssl marker, never the port."""
+    marker = 'use_ssl' in auth
+    if 'use_ssl' in service:
+        use_ssl = service['use_ssl']
+        if type(use_ssl) is not bool:
+            raise InferenceConfigurationError('inference use_ssl must be an explicit boolean')
+        if marker and not use_ssl:
+            raise InferenceConfigurationError('conflicting inference TLS policy')
+        return use_ssl
+    if 'auth' not in service:
+        raise InferenceConfigurationError('missing inference TLS policy (use_ssl or auth list required)')
+    # Provisional CRIC convention: a present auth list without the marker means no TLS.
+    return marker
+
+
+def _resolve_authentication_method(service: dict, auth: list) -> str:
+    """Select an authentication method independently of transport flags."""
+    allowed = ('none', 'token', 'x509')
+    methods = [item for item in auth if item != 'use_ssl']
+    if not methods and 'auth' in service:
+        methods = ['none']
+    if 'none' in methods and len(methods) > 1:
         raise InferenceConfigurationError('conflicting inference authentication policy')
     if 'authentication_method' in service:
         method = service['authentication_method']
-        if method not in allowed or (auth and method not in auth):
+        if method not in allowed or (methods and method not in methods):
             raise InferenceConfigurationError('conflicting or unsupported selected inference authentication method')
-    elif len(auth) == 1:
-        method = auth[0]
+    elif len(methods) == 1:
+        method = methods[0]
     else:
         raise InferenceConfigurationError('inference authentication requires an explicit selection')
     return method
@@ -153,25 +181,29 @@ def _remove_inference_file(path: str) -> None:
         pass
 
 
-def prepare_inference_file(workdir: str, metadata: dict) -> bool:
+def _unavailable(path: str, reason: str, required: bool) -> bool:
+    """Remove stale configuration and apply the requested failure policy."""
+    _remove_inference_file(path)
+    if required:
+        raise InferenceConfigurationError(f'IaaS validation requires a usable inference service: {reason}')
+    logger.warning('IaaS requested but %s; continuing without IaaS', reason)
+    return False
+
+
+def prepare_inference_file(workdir: str, metadata: dict, required: bool = False) -> bool:
     """Replace the reserved per-job file atomically, or remove it on fallback.
 
-    Invalid or unavailable services are diagnosed; the existing fallback policy
-    is retained until the behavior for explicitly requested IaaS is agreed.
-    I/O failures propagate: a stale or partially prepared file must not be used.
+    Validation mode fails before launch if no usable configuration exists.
+    Normal jobs retain the existing fallback policy. I/O failures propagate.
     """
     path = os.path.join(workdir, FILENAME)
     try:
         service = resolve_inference_service(metadata)
-        if service is None:
-            logger.warning('IaaS requested but no inference service is configured for the worker queue; continuing without IaaS')
         document = service.as_athena_json() if service is not None else None
     except InferenceConfigurationError as exc:
-        logger.warning('IaaS requested but inference service not configured for payload: %s; continuing without IaaS', exc)
-        document = None
+        return _unavailable(path, str(exc), required)
     if document is None:
-        _remove_inference_file(path)
-        return False
+        return _unavailable(path, 'no inference service is configured for the worker queue', required)
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=workdir,
@@ -192,19 +224,20 @@ def prepare_inference_file(workdir: str, metadata: dict) -> bool:
 
 
 def prepare_job_inference(job: Any) -> bool:
-    """Prepare configuration only for requested jobs using trusted worker metadata."""
+    """Prepare configuration for requested jobs or explicit worker validation mode."""
     # The filename is reserved by the Pilot/Athena interface. Never delete or
     # overwrite an explicitly declared job input/output with that name.
     if any(getattr(fspec, 'lfn', None) == FILENAME
            for field in ('indata', 'outdata', 'logdata') for fspec in (getattr(job, field, None) or [])):
         raise OSError('reserved inference configuration filename conflicts with job file')
-    if getattr(job, 'use_iaas', False) is not True:
+    validation = infosys.iaas_validation
+    if validation:
+        logger.info('developer IaaS validation mode enabled for worker queue')
+    if not validation and getattr(job, 'use_iaas', False) is not True:
         _remove_inference_file(os.path.join(job.workdir, FILENAME))
         return False
     try:
         metadata = infosys.get_inference_metadata(getattr(getattr(job, 'infosys', None), 'pandaqueue', None))
     except ValueError:
-        logger.warning('IaaS requested but worker queue provenance is unavailable; continuing without IaaS')
-        _remove_inference_file(os.path.join(job.workdir, FILENAME))
-        return False
-    return prepare_inference_file(job.workdir, metadata)
+        return _unavailable(os.path.join(job.workdir, FILENAME), 'worker queue provenance is unavailable', validation)
+    return prepare_inference_file(job.workdir, metadata, required=validation)

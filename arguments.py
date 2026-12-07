@@ -286,6 +286,11 @@ def add_queue_args(parser: argparse.ArgumentParser) -> None:
         help="MANDATORY: queue name (e.g., AGLT2_TEST-condor)",
     )
     parser.add_argument(
+        "--iaas-validation-queue",
+        default=None,
+        help="Developer only: force IaaS configuration for all ATLAS jobs on this exact worker queue; fail if unavailable",
+    )
+    parser.add_argument(
         "-r",
         "--resource",
         dest="resource",
@@ -620,4 +625,7 @@ def get_args() -> Any:
     add_realtimelogging_args(parser)
     add_rucio_args(parser)
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.iaas_validation_queue is not None and (args.iaas_validation_queue != args.queue or args.pilot_user.lower() != 'atlas'):
+        parser.error('--iaas-validation-queue must match --queue and requires --pilot-user atlas')
+    return args
