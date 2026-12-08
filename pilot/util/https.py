@@ -1565,17 +1565,21 @@ def get_panda_server(url: str, port: int, update_server: bool = True) -> str:
     """Resolve and optionally randomise the PanDA server URL.
 
     When *url* is non-empty it is parsed and normalised; otherwise the value
-    from the pilot config is used.  If *update_server* is ``True`` (default)
-    the hostname ``pandaserver.cern.ch`` is replaced with a randomly chosen
-    IP address resolved via DNS, providing basic load balancing.
+    from the pilot config is used.  The hostname ``pandaserver.cern.ch`` is
+    then replaced with the host name of a randomly chosen server behind that
+    DNS alias, providing basic load balancing.  The randomisation is skipped
+    if *update_server* is ``False``, or if it has been disabled with the
+    pilot option ``--no-server-randomization`` (e.g. for sites where an
+    outbound proxy only allows ``pandaserver.cern.ch``).
 
     Args:
         url: Server URL from pilot options (port may be embedded or supplied
             separately); pass an empty string to use the config default.
         port: Port number to embed in the URL when not already present in
             *url*.
-        update_server: If ``True``, attempt DNS randomisation of the default
-            PanDA server address.
+        update_server: ``False`` if the pilot does not update the server
+            (pilot option ``--noserverupdate``), in which case no DNS
+            randomisation is attempted.
 
     Returns:
         Fully-qualified server URL string ready for use in requests.
@@ -1608,6 +1612,25 @@ def get_panda_server(url: str, port: int, update_server: bool = True) -> str:
     if not update_server:
         return pandaserver
 
+    if not pilot_cache.randomize_server:
+        logger.debug(f'server randomization is disabled - will use {pandaserver}')
+        return pandaserver
+
+    return randomize_panda_server(pandaserver)
+
+
+def randomize_panda_server(pandaserver: str) -> str:
+    """Replace ``pandaserver.cern.ch`` in *pandaserver* with the host name of a randomly chosen server behind it.
+
+    The servers are found via DNS.  If the lookup fails, *pandaserver* is returned unchanged.  A URL that does
+    not contain ``pandaserver.cern.ch`` is also returned unchanged.
+
+    Args:
+        pandaserver: Fully-qualified server URL, e.g. ``'https://pandaserver.cern.ch:25443'``.
+
+    Returns:
+        The server URL with the alias replaced, e.g. ``'https://aipanda094.cern.ch:25443'``.
+    """
     # set a timeout to prevent potential hanging due to problems with DNS resolution, or if the DNS
     # server is slow to respond
     socket.setdefaulttimeout(config.Pilot.http_maxtime)

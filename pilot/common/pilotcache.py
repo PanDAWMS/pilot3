@@ -70,6 +70,9 @@ def get_pilot_cache():
             # True once a TLS handshake made by urllib (Python's own OpenSSL) has timed out. Requests
             # that have a curl fallback then go straight to curl (see pilot.util.https.urllib_tls_broken)
             self.urllib_tls_broken = False
+            # False if the pilot should keep pandaserver.cern.ch rather than replacing it with a randomly chosen
+            # server host name (pilot option --no-server-randomization; see pilot.util.https.get_panda_server)
+            self.randomize_server = True
 
         def get_pids(self):
             """Get the list of process IDs (PIDs) from the cgroups dictionary.

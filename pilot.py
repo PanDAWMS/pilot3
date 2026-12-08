@@ -19,7 +19,7 @@
 # Authors:
 # - Mario Lassnig, mario.lassnig@cern.ch, 2016-17
 # - Daniel Drizhuk, d.drizhuk@gmail.com, 2017
-# - Paul Nilsson, paul.nilsson@cern.ch, 2017-25
+# - Paul Nilsson, paul.nilsson@cern.ch, 2017-26
 
 """This is the entry point for the PanDA Pilot, executed with 'python3 pilot.py <args>'."""
 
@@ -397,6 +397,10 @@ def set_environment_variables():
 
     if args.output_dir:
         environ["PILOT_OUTPUT_DIR"] = args.output_dir
+
+    # should pandaserver.cern.ch be replaced with a randomly chosen server host name? (must be set before any
+    # get_panda_server() call)
+    pilot_cache.randomize_server = args.randomize_server
 
     # keep track of the server urls
     environ["PANDA_SERVER_URL"] = get_panda_server(
