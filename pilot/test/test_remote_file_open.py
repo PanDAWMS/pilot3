@@ -24,9 +24,11 @@
 import os
 import queue
 import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from pilot.util.filehandling import looks_like_root_file
 from pilot.user.atlas.common import (
@@ -163,8 +165,18 @@ class TestGetFileLists(unittest.TestCase):
     """Unit tests for get_file_lists() in pilot/scripts/open_remote_file.py."""
 
     def setUp(self):
-        """Create a temporary directory for TURL file fixtures."""
+        """Create a temporary directory for TURL file fixtures and capture message().
+
+        message() also appends to the instant log file, using a path relative to the current directory.
+        In production the script runs in the job work directory, but in the tests that would be the
+        directory the tests are run from (e.g. the repository root), so it is replaced here.
+        """
         self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.messages = []
+        message_patcher = patch.object(open_remote_file, 'message', side_effect=self.messages.append)
+        message_patcher.start()
+        self.addCleanup(message_patcher.stop)
 
     def _write_turl_file(self, turls: list) -> str:
         """Write a list of TURLs to a temp file, one per line, and return the path."""
@@ -188,6 +200,7 @@ class TestGetFileLists(unittest.TestCase):
     def test_bad_type_returns_empty(self):
         """A non-string turls_string with no turl_file must return an empty list."""
         self.assertEqual(get_file_lists(None)['turls'], [])  # type: ignore[arg-type]
+        self.assertEqual(self.messages, ['unexpected type for turls_string: NoneType'])
 
     # -- turl_file path --------------------------------------------------------
 
@@ -214,6 +227,7 @@ class TestGetFileLists(unittest.TestCase):
     def test_missing_turl_file_returns_empty(self):
         """A missing turl_file must return an empty list without raising."""
         self.assertEqual(get_file_lists(None, turl_file='/nonexistent/turls.txt')['turls'], [])
+        self.assertTrue(any(msg.startswith("failed to read turl file '/nonexistent/turls.txt'") for msg in self.messages))
 
     def test_large_file_round_trips(self):
         """1000 TURLs written to a file must be read back exactly."""

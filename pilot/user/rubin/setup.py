@@ -17,7 +17,7 @@
 # under the License.
 #
 # Authors:
-# - Paul Nilsson, paul.nilsson@cern.ch, 2017-25
+# - Paul Nilsson, paul.nilsson@cern.ch, 2017-26
 
 """Job setup and environment preparation for the Rubin experiment plugin."""
 
@@ -40,6 +40,7 @@ from pilot.util.container import execute
 from pilot.util.filehandling import (
     copy,
     head,
+    remove,
 )
 
 logger = logging.getLogger(__name__)
@@ -173,7 +174,8 @@ def download_transform(url: str, transform_name: str, workdir: str) -> tuple[boo
     path = os.path.join(workdir, transform_name)
     ip_version = os.environ.get('PILOT_IP_VERSION', 'IPv6')
     command = 'curl' if ip_version == 'IPv6' else 'curl -4'
-    cmd = f'{command} -sS \"{url}\" > {path}'
+    # -f: fail (exit 22, no output) on HTTP errors, rather than saving the server's error page as the transform
+    cmd = f'{command} -sSf \"{url}\" > {path}'
     trial = 1
     max_trials = 3
 
@@ -214,6 +216,11 @@ def download_transform(url: str, transform_name: str, workdir: str) -> tuple[boo
             status = True
             break
         trial += 1
+
+    # never leave a partial or empty transform behind after a failed download (the shell
+    # redirection creates the file even when curl fails)
+    if not status and os.path.exists(path):
+        remove(path)
 
     return status, diagnostics
 

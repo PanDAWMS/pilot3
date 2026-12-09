@@ -17,7 +17,7 @@
 # under the License.
 #
 # Authors:
-# - Paul Nilsson, paul.nilsson@cern.ch, 2018-25
+# - Paul Nilsson, paul.nilsson@cern.ch, 2018-26
 
 """Process management utilities: monitoring, killing, and resource-usage tracking."""
 
@@ -46,7 +46,6 @@ from pilot.util.psutils import (
     is_zombie,
     list_processes_and_threads
 )
-from pilot.util.timer import timeout
 
 logger = logging.getLogger(__name__)
 
@@ -665,6 +664,32 @@ def is_process_running(process_id: int) -> bool:
         return False
 
 
+def leave_work_dir(workdir: str) -> None:
+    """Move the pilot out of a job's work directory that is about to be removed.
+
+    The Event Service executor changes the pilot's current directory to the job's
+    work directory (BaseExecutor.set_payload) and changes it back only when it
+    stops. If the work directory is removed first, the pilot is left in a deleted
+    directory, every later command fails in getcwd(), and the pilot stops after
+    its first job.
+
+    Args:
+        workdir: the job's work directory.
+    """
+    try:
+        current = os.path.realpath(os.getcwd())
+    except FileNotFoundError:
+        current = None
+    target = os.path.realpath(workdir)
+    if current is None or current == target or current.startswith(target + os.sep):
+        home = os.path.dirname(target)
+        try:
+            os.chdir(home)
+            logger.info(f'changing current dir from {current} to {home} before removing {workdir}')
+        except OSError as error:
+            logger.warning(f'could not leave {workdir} for {home}: {error}')
+
+
 def cleanup(job: JobData, args: object) -> None:
     """Cleanup called after completion of job.
 
@@ -676,6 +701,7 @@ def cleanup(job: JobData, args: object) -> None:
 
     # make sure the workdir is deleted
     if args.cleanup:
+        leave_work_dir(job.workdir)
         if remove_dir_tree(job.workdir):
             logger.info(f'removed {job.workdir}')
 
@@ -940,9 +966,6 @@ def reap_zombies(pid: int = -1) -> None:
     Args:
         pid: Process id. Use -1 for any child of the current process.
     """
-    max_timeout = 20
-
-    @timeout(seconds=max_timeout)
     def waitpid(pid: int = -1) -> None:
         """Reap zombie child processes using WNOHANG until none remain.
 
@@ -960,7 +983,8 @@ def reap_zombies(pid: int = -1) -> None:
                     logger.info(f'pid={_pid} exited with {exit_code}')
         except ChildProcessError:
             pass
-    logger.info(f'reaping zombies for max {max_timeout} seconds')
+    # no time-out wrapper: WNOHANG never blocks, and waitpid() must run in this process to reap its children
+    logger.info('reaping zombies')
     waitpid(pid)
 
 

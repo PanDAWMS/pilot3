@@ -67,6 +67,12 @@ tracing_rucio = False      ## should Rucio send the trace?
 FAILED_ATTEMPT_STATES = ('FAILED', 'FAIL_VALIDATE')  # Rucio client states of a failed download attempt
 STAGEIN_ATTEMPT_FAILED = 'STAGEIN_ATTEMPT_FAILED'  # clientState of the trace of a failed download attempt
 STAGEOUT_ATTEMPT_FAILED = 'STAGEOUT_ATTEMPT_FAILED'  # clientState of the trace of a failed upload attempt
+# Rucio's UploadClient._upload_item() wraps protocol.put() in retry(...)(mtries=2) (35.6.0 and master), and the gfal
+# protocol cancels a put that outlives its transfer_timeout by more than 60 s (watchdog). One pilot upload attempt can
+# therefore take up to RUCIO_PUT_TRIES * (transfer_timeout + GFAL_WATCHDOG_GRACE) seconds.
+RUCIO_PUT_TRIES = 2
+GFAL_WATCHDOG_GRACE = 60
+STAGEOUT_TIMEOUT_MARGIN = 10  # give the API a chance to do the time-out first
 
 
 def is_valid_for_copy_in(files: list) -> bool:
@@ -645,13 +651,10 @@ def copy_out(files: list, **kwargs: dict) -> list:  # noqa: C901
         logger.info(f'the file will be uploaded to {fspec.ddmendpoint}')
         trace_report_out = []
         attempts = []  # failed upload attempts that were followed by another attempt
-        transfer_timeout = get_timeout(fspec.filesize)
-        ctimeout = transfer_timeout + 10  # give the API a chance to do the time-out first
         stageout_attempts = get_number_of_attempts()
-        if stageout_attempts > 1:
-            ctimeout *= stageout_attempts
-
-        logger.info(f'overall transfer timeout={ctimeout} (stageout attempts: {stageout_attempts})')
+        transfer_timeout, ctimeout = get_stageout_timeouts(fspec.filesize, stageout_attempts)
+        logger.info(f'overall transfer timeout={ctimeout} (stageout attempts: {stageout_attempts}, '
+                    f'rucio put timeout={transfer_timeout} x {RUCIO_PUT_TRIES} tries)')
 
         error_msg = ""
         ec = 0
@@ -936,6 +939,29 @@ def get_number_of_attempts() -> int:
         stageout_attempts = 1
 
     return stageout_attempts
+
+
+def get_stageout_timeouts(filesize: int, stageout_attempts: int) -> tuple[int, int]:
+    """
+    Get the Rucio put time-out and the overall stage-out time-out for a file.
+
+    The file-size based time-out (see :func:`get_timeout`) is shared between Rucio's internal put tries, so
+    that every upload attempt made by the pilot ends within its share of the overall time-out. Previously
+    each Rucio put got the full file-size based time-out while the overall time-out only allowed one put per
+    attempt, so a slow first attempt used up the whole budget and the pilot never retried
+    (e.g. PanDA job 7467254310: attempt 1 of 2 ran for 858 s and was cut by the overall time-out).
+
+    Args:
+        filesize: file size in bytes.
+        stageout_attempts: number of pilot upload attempts.
+
+    Returns:
+        Tuple of (transfer time-out per Rucio put, overall time-out for all attempts) in seconds.
+    """
+    put_timeout = get_timeout(filesize) // RUCIO_PUT_TRIES  # get_timeout() is at least 400 s
+    attempt_timeout = RUCIO_PUT_TRIES * (put_timeout + GFAL_WATCHDOG_GRACE) + STAGEOUT_TIMEOUT_MARGIN
+
+    return put_timeout, max(1, stageout_attempts) * attempt_timeout
 
 
 def _stage_out_api(fspec: Any, summary_file_path: str, trace_report: dict, trace_report_out: list,  # noqa: C901

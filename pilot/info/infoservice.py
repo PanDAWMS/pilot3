@@ -34,7 +34,9 @@ in a unified structured way via provided high-level API.
 
 import inspect
 import logging
+import shlex
 import traceback
+from copy import deepcopy
 from typing import Any
 
 from pilot.common.exception import PilotException, NotDefined, QueuedataFailure
@@ -46,6 +48,36 @@ from .queuedata import QueueData
 from .storagedata import StorageData
 
 logger = logging.getLogger(__name__)
+
+
+def _catchall_enables_iaas_validation(catchall: Any) -> bool:
+    """Recognize a standalone iaas_validation entry in the comma-separated PQ catchall."""
+    if not isinstance(catchall, str) or not catchall:
+        return False
+    # Respect quoted values such as singularity_options containing commas.
+    lexer = shlex.shlex(catchall, posix=True)
+    lexer.whitespace = ','
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    try:
+        entries = list(lexer)
+    except ValueError:
+        logger.warning('malformed PQ catchall; IaaS validation disabled')
+        return False
+    return any(entry.strip() == 'iaas_validation' for entry in entries)
+
+
+def _log_iaas_snapshot(pandaqueue: str, queue: Any, validation: bool) -> None:
+    """Report effective external IaaS metadata without dumping catchall or service values."""
+    record = queue if isinstance(queue, dict) else {}
+    catchall = record.get('catchall')
+    services = record.get('inference')
+    logger.info('IaaS worker snapshot: queue=%s source=external-provider (before overrides) '
+                'record_present=%s catchall_present=%s catchall_is_string=%s catchall_nonempty=%s '
+                'iaas_validation=%s inference_present=%s inference_entries=%s',
+                pandaqueue, isinstance(queue, dict), 'catchall' in record, isinstance(catchall, str),
+                isinstance(catchall, str) and bool(catchall.strip()), validation, 'inference' in record,
+                len(services) if isinstance(services, list) else 'not-a-list-or-absent')
 
 
 class InfoService:
@@ -95,6 +127,8 @@ class InfoService:
     def __init__(self):
         """Init class instance."""
         self.pandaqueue = None
+        self._iaas_validation = False
+        self._inference_metadata = {}  # external queue snapshot, never populated by job overrides
         self.queuedata = None   ## cache instance of QueueData for PandaQueue settings
         self.queues_info = {}    ## cache of QueueData objects for PandaQueue settings
         self.storages_info = {}   ## cache of QueueData objects for DDMEndpoint settings
@@ -121,6 +155,8 @@ class InfoService:
         self.jobinfo = jobinfo  # or JobInfoProvider()
         self.extinfo = extinfo or ExtInfoProvider(cache_time=self.cache_time)
         self.pandaqueue = pandaqueue
+        self._iaas_validation = False
+        self._inference_metadata = {}
 
         if not self.pandaqueue:
             raise PilotException('failed to initialize InfoService: panda queue name is not set')
@@ -149,7 +185,7 @@ class InfoService:
         return inspect.stack()[1][3]
 
     @classmethod
-    def _resolve_data(cls, fname: Any, providers: Any = None, args: list = None, kwargs: dict = None, merge: bool = False) -> Any:
+    def _resolve_data(cls, fname: Any, providers: Any = None, args: list = None, kwargs: dict = None, merge: bool = False, on_result: Any = None) -> Any:
         """Resolve data by calling function `fname` of passed provider objects.
 
         Iterate over `providers`, merge data from all providers if merge is True,
@@ -162,6 +198,7 @@ class InfoService:
             args: list of arguments to be passed to function.
             kwargs: list of keyword arguments to be passed to function.
             merge: if True then merge data from all providers.
+            on_result: optional observer of a provider result before merging.
 
         Returns:
             Any: the result of first successful execution will be returned.
@@ -181,6 +218,8 @@ class InfoService:
             if callable(fcall):
                 try:
                     r = fcall(*(args or []), **(kwargs or {}))
+                    if on_result is not None:
+                        on_result(provider, r)
                     if not merge:
                         return r
                     ret = merge_dict_data(ret or {}, r or {})
@@ -204,15 +243,46 @@ class InfoService:
         cache = self.queues_info
 
         if pandaqueue not in cache:  # not found in cache: do load and initialize data
+            # Capture only the external provider response on the worker-level InfoService.
+            # Job-specific instances must never establish the inference trust boundary.
+            external_record = None
+
+            def capture_external(provider: Any, result: Any) -> None:
+                nonlocal external_record
+                if self.jobinfo is None and pandaqueue == self.pandaqueue and provider is self.extinfo and isinstance(result, dict):
+                    queue = result.get(pandaqueue)
+                    if isinstance(queue, dict):
+                        external_record = queue
+                        self._iaas_validation = _catchall_enables_iaas_validation(queue.get('catchall'))
+                        if 'inference' in queue:
+                            self._inference_metadata = {'inference': deepcopy(queue['inference'])}
+
             # the order of providers makes the priority
             r = self._resolve_data(self.whoami(), providers=(self.confinfo, self.jobinfo, self.extinfo), args=[pandaqueue],
                                    kwargs={'schedconf_priority': self.resolve_schedconf_sources()},
-                                   merge=True)
+                                   merge=True, on_result=capture_external)
+            if self.jobinfo is None and pandaqueue == self.pandaqueue:
+                _log_iaas_snapshot(pandaqueue, external_record, self._iaas_validation)
             queuedata = r.get(pandaqueue)
             if queuedata:
                 cache[pandaqueue] = QueueData(queuedata)
 
         return cache.get(pandaqueue)
+
+    @property
+    def iaas_validation(self) -> bool:
+        """Return the external worker PQ validation policy, not job or merged queue settings."""
+        return self._iaas_validation
+
+    def get_inference_metadata(self, pandaqueue: str) -> dict:
+        """Return a defensive copy of the worker's external inference association.
+
+        Only the initialized worker queue is eligible; do not resolve another queue
+        or consult a job-specific provider for this security-sensitive association.
+        """
+        if self.jobinfo is not None or not self.pandaqueue or pandaqueue != self.pandaqueue:
+            raise ValueError('inference metadata requires the initialized worker queue')
+        return deepcopy(self._inference_metadata)
 
     #@require_init
     def resolve_storage_data(self, ddmendpoints: list = None) -> dict:  ## high level API

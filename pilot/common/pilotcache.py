@@ -67,6 +67,18 @@ def get_pilot_cache():
             self.token_next_refresh = 0
             # ids of jobs whose final server update failed because the token was rejected
             self.token_failed_final_updates = set()
+            # True once a TLS handshake made by urllib (Python's own OpenSSL) has timed out. Requests
+            # that have a curl fallback then go straight to curl (see pilot.util.https.urllib_tls_broken)
+            self.urllib_tls_broken = False
+            # False if the pilot should keep pandaserver.cern.ch rather than replacing it with a randomly chosen
+            # server host name (pilot option --no-server-randomization; see pilot.util.https.get_panda_server)
+            self.randomize_server = True
+            # MachineFeatures shutdowntime (epoch s) most recently reported in the log, so that a new or
+            # changed value is logged once (see pilot.control.monitor.run_shutdowntime_minute_check)
+            self.machinefeatures_shutdowntime = None
+            # MachineFeatures shutdowntime (epoch s) that caused the pilot to abort, or None if the pilot
+            # was not aborted because of it (see pilot.util.common.get_maxtime_diag)
+            self.shutdowntime_reached = None
 
         def get_pids(self):
             """Get the list of process IDs (PIDs) from the cgroups dictionary.

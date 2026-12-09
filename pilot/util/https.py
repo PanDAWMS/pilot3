@@ -102,6 +102,7 @@ from .auxiliary import (  # pylint: disable=wrong-import-position
     mask_sensitive_response,
     set_pilot_state
 )
+from .common import get_maxtime_diag  # pylint: disable=wrong-import-position
 from .config import config  # pylint: disable=wrong-import-position
 from .constants import get_pilot_version  # pylint: disable=wrong-import-position
 from .filehandling import (  # pylint: disable=wrong-import-position
@@ -118,6 +119,9 @@ pilot_cache = get_pilot_cache()
 # authentication (and no X.509 failover rescued the request). Callers use is_token_rejection()
 # to recognise it, e.g. to skip the curl fallback, which would only resend the same token.
 TOKEN_REJECTED = "authentication rejected by server"
+
+# Part of the error raised by Python's ssl module when a TLS handshake times out (see note_tls_failure())
+TLS_HANDSHAKE_TIMEOUT = "handshake operation timed out"
 
 _ctx = namedtuple('_ctx', 'ssl_context user_agent capath cacert')
 _ctx.ssl_context = None
@@ -360,7 +364,10 @@ def request(url: str,
             data: dict[str, Any] | None = None,
             plain: bool = False,
             secure: bool = True,
-            ipv: str = "IPv6") -> Any:
+            ipv: str | None = None,
+            *,
+            method: str = "POST",
+            x509: bool = False) -> Any:
     """Curl-based HTTP request fallback.
 
     Delegates to :func:`send_request_with_token_via_curl_config` which writes
@@ -379,44 +386,60 @@ def request(url: str,
             ``"IPv4"``, ``-4`` is passed to curl so that connections are
             forced over IPv4.  Required on sites such as Karolina HPC where
             only the IPv4 path is routed through the HTTP proxy and IPv6
-            connections are unreachable.
+            connections are unreachable.  ``None`` (default) means the value
+            of ``PILOT_IP_VERSION`` (set from ``PQ.params.internet_protocol_version``).
+        method: ``"POST"`` (default) sends *data* as the JSON body; ``"GET"``
+            sends *data* as query parameters.
+        x509: If ``True``, authenticate with the pilot's X.509 proxy only (no
+            token, no ``Origin`` header), passing the proxy to curl even when
+            it is a GSI proxy.
 
     Returns:
         Parsed dict on JSON success, raw string on parse failure, or failure
         string beginning with ``"failed to send request:"``.
     """
-    logger.info("curl fallback request: url=%s, secure=%s, ipv=%s", url, secure, ipv)
+    ipv = ipv or os.environ.get("PILOT_IP_VERSION") or "IPv6"
+    logger.info("curl fallback request: url=%s, method=%s, secure=%s, ipv=%s, x509=%s", url, method, secure, ipv, x509)
     logger.debug("curl fallback payload preview (first 1024 chars): %s", json.dumps(data or {})[:1024])
 
     connect_timeout, total_timeout = _get_request_timeouts()
 
     try:
-        auth_token, _ = get_local_oidc_token_info()
-        auth_token_content = get_auth_token_content(auth_token)
-
-        # A GSI proxy must not be passed as --cert/--key to curl (unpatched OpenSSL
-        # rejects proxy-cert extensions).  When the cacert is a proxy, suppress
-        # client-certificate injection so the request uses server-auth-only TLS.
         _cacert = _ctx.cacert or ""
-        _proxy_cert = is_proxy_certificate(_cacert)
-        if _proxy_cert:
-            logger.debug("request(): cacert is a GSI proxy - suppressing --cert/--key in curl call")
+        if x509:
+            auth_token_content = None
+            extra_headers = None
+            use_token_only = False
+            certfile = _cacert or None
+        else:
+            auth_token, _auth_origin = get_local_oidc_token_info()
+            auth_token_content = get_auth_token_content(auth_token)
+            extra_headers = {"Origin": _auth_origin or "atlas.pilot"}
 
-        _, _auth_origin = get_local_oidc_token_info()
+            # A GSI proxy must not be passed as --cert/--key to curl (unpatched OpenSSL
+            # rejects proxy-cert extensions).  When the cacert is a proxy, suppress
+            # client-certificate injection so the request uses server-auth-only TLS.
+            use_token_only = is_proxy_certificate(_cacert)
+            if use_token_only:
+                logger.debug("request(): cacert is a GSI proxy - suppressing --cert/--key in curl call")
+            certfile = None if use_token_only else _cacert or None
+
         res = send_request_with_token_via_curl_config(
             url=url,
             payload=data,
             cacertfile=_ctx.capath or "/etc/grid-security/certificates",
             use_capath=bool(_ctx.capath),
             token=auth_token_content,
-            extra_headers={"Origin": _auth_origin or "atlas.pilot"},
-            use_token_only=_proxy_cert,
-            certfile=None if _proxy_cert else _cacert or None,
-            keyfile=None if _proxy_cert else _cacert or None,
+            extra_headers=extra_headers,
+            use_token_only=use_token_only,
+            certfile=certfile,
+            keyfile=certfile,
             connect_timeout=connect_timeout,
             total_timeout=total_timeout,
             verify=True,
             force_ipv4=(ipv == "IPv4"),
+            method=method,
+            allow_proxy_cert=x509,
         )
     except Exception as exc:  # pylint: disable=broad-exception-caught
         logger.exception("curl fallback raised unexpected exception: %s", exc)
@@ -657,12 +680,18 @@ def execute_urllib(url: str, data: dict, plain: bool, secure: bool) -> urllib.re
     return req
 
 
-def get_urlopen_output(req: urllib.request.Request, context: ssl.SSLContext) -> tuple[int, str]:
+def get_urlopen_output(req: urllib.request.Request, context: ssl.SSLContext, timeout: float | None = None) -> tuple[int, Any]:
     """Open *req* with :func:`~urllib.request.urlopen` and return the response.
+
+    The caller owns the returned response object: it must read and close it, and
+    must be prepared for the read to fail (e.g. ``TimeoutError``), since only the
+    connection phase and the response headers are handled here.
 
     Args:
         req: Prepared :class:`urllib.request.Request` to send.
         context: SSL context to use, or ``None`` for no TLS verification.
+        timeout: Socket timeout in seconds for the connection and for each later
+            read on the response; defaults to ``config.Pilot.http_maxtime``.
 
     Returns:
         A two-element tuple ``(exitcode, output)`` where *exitcode* is ``0``
@@ -671,13 +700,23 @@ def get_urlopen_output(req: urllib.request.Request, context: ssl.SSLContext) -> 
     """
     exitcode = -1
     output = ""
+    if timeout is None:
+        timeout = int(config.Pilot.http_maxtime)
     logger.debug('ok about to open url')
+    # note: HTTPError must be caught first since it is a subclass of URLError (and so of OSError).
+    # OSError covers URLError, ssl.SSLError, TimeoutError/socket.timeout and connection resets,
+    # and HTTPException covers the http.client protocol errors (incl. RemoteDisconnected)
     try:
-        output = urllib.request.urlopen(req, context=context)  # pylint: disable=consider-using-with
+        output = open_url(req, context=context, timeout=timeout)
     except urllib.error.HTTPError as exc:
-        logger.warning(f'server error ({exc.code}): {exc.read()}')
-    except (urllib.error.URLError, http_client.RemoteDisconnected, ssl.SSLError) as exc:
-        logger.warning(f'connection error: {getattr(exc, "reason", exc)}')
+        try:
+            body = exc.read()
+        except (OSError, http_client.HTTPException) as read_exc:
+            body = f'(could not read error body: {read_exc})'
+        logger.warning(f'server error ({exc.code}): {body}')
+    except (OSError, http_client.HTTPException) as exc:
+        logger.warning(f'connection error ({type(exc).__name__}): {getattr(exc, "reason", exc)}')
+        note_tls_failure(exc)
     else:
         exitcode = 0
     logger.debug(f'ok url opened: exitcode={exitcode}')
@@ -775,7 +814,7 @@ def send_update(update_function: str, data: dict[str, Any], url: str, port: int,
             job.completed = True
             msg = "the max batch system time limit has been reached"
             logger.warning(msg)
-            job.piloterrorcodes, job.piloterrordiags = errors.add_error_code(errors.REACHEDMAXTIME, msg=msg)
+            job.piloterrorcodes, job.piloterrordiags = errors.add_error_code(errors.REACHEDMAXTIME, msg=get_maxtime_diag(msg))
             add_error_codes(data, job)
 
     # Prevent delayed heartbeats after completion (as in your current code)
@@ -1075,6 +1114,67 @@ def _parse_curl_json(stdout: str) -> str | dict[str, Any]:
             return stdout
 
 
+def _curl_config_lines(url: str, headers: dict[str, str], payload_path: str | None) -> list[str]:
+    """Return the lines of a curl config file for a request.
+
+    Args:
+        url: Full URL, including any query parameters.
+        headers: Request headers.
+        payload_path: JSON body file for a POST request, or ``None`` for a GET request.
+
+    Returns:
+        The config file lines.
+    """
+    config_lines = [f'url = "{url}"']
+    for key, value in headers.items():
+        # Escape any double quotes in header values for the config file
+        safe_val = value.replace('"', '\\"')
+        config_lines.append(f'header = "{key}: {safe_val}"')
+
+    if payload_path:
+        config_lines.append(f'data = @{payload_path}')
+        config_lines.append("request = POST")
+    else:
+        config_lines.append("request = GET")
+
+    return config_lines
+
+
+def _curl_cert_options(certfile: str | None, keyfile: str | None, use_token_only: bool,
+                       allow_proxy_cert: bool) -> tuple[list[str], dict[str, str] | None]:
+    """Return the curl client-certificate options and the environment for the curl process.
+
+    A GSI proxy is not passed to curl (unpatched OpenSSL rejects proxy-certificate extensions,
+    causing TLS handshake errors), unless *allow_proxy_cert* is set, in which case it is passed
+    and ``OPENSSL_ALLOW_PROXY_CERTS=1`` is set in the environment of the curl process.
+
+    Args:
+        certfile: Client certificate (or proxy) file, or ``None``.
+        keyfile: Client key file, or ``None``.
+        use_token_only: If ``True``, no client certificate is used.
+        allow_proxy_cert: If ``True``, a GSI proxy is passed to curl.
+
+    Returns:
+        A tuple ``(options, env)``: the ``--cert``/``--key`` options, and the environment for
+        the curl process (``None`` to inherit the pilot's environment).
+    """
+    if use_token_only:
+        return [], None
+
+    certfile_is_proxy = is_proxy_certificate(certfile or "")
+    if certfile_is_proxy and not allow_proxy_cert:
+        return [], None
+
+    options = []
+    if certfile:
+        options.extend(["--cert", certfile])
+    if keyfile:
+        options.extend(["--key", keyfile])
+    env = dict(os.environ, OPENSSL_ALLOW_PROXY_CERTS="1") if certfile_is_proxy else None
+
+    return options, env
+
+
 def send_request_with_token_via_curl_config(  # noqa: C901  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
     url: str,
     payload: dict[str, Any],
@@ -1091,6 +1191,8 @@ def send_request_with_token_via_curl_config(  # noqa: C901  # pylint: disable=to
     config_dir: str | None = None,
     verify: bool = True,
     force_ipv4: bool = False,
+    method: str = "POST",
+    allow_proxy_cert: bool = False,
 ) -> str | dict[str, Any]:
     """Send JSON via curl using a curl config file and return parsed JSON or raw stdout.
 
@@ -1122,11 +1224,19 @@ def send_request_with_token_via_curl_config(  # noqa: C901  # pylint: disable=to
         verify: Whether to verify server certificate. If False, pass --insecure to curl.
         force_ipv4: If True, pass ``-4`` to curl to force IPv4. Required on sites (e.g. Karolina HPC)
             where only IPv4 is routed through the HTTP proxy and IPv6 connections are unreachable.
+        method: ``"POST"`` (default) sends *payload* as the JSON body. ``"GET"`` sends no body and
+            adds *payload* to the URL as query parameters (``None`` values are left out).
+        allow_proxy_cert: If True, a GSI proxy given as *certfile* is passed to curl (``--cert``/``--key``)
+            with ``OPENSSL_ALLOW_PROXY_CERTS=1`` set, instead of being suppressed.
 
     Returns:
         dict parsed from server JSON, raw stdout string on parse failure, or error string
         beginning with "failed to send request:" on errors.
     """
+    is_get = method.upper() == "GET"
+    if is_get:
+        url = _merge_query(url, payload)
+
     tmpdir = None
     payload_path = None
     config_path = None
@@ -1135,12 +1245,13 @@ def send_request_with_token_via_curl_config(  # noqa: C901  # pylint: disable=to
         base_tmpdir = config_dir or os.getenv("PILOT_HOME") or tempfile.gettempdir()
         tmpdir = tempfile.mkdtemp(prefix="curl_cfg_", dir=base_tmpdir)
 
-        # Write payload JSON
-        payload_path = os.path.join(tmpdir, "payload.json")
-        with open(payload_path, "w", encoding="utf-8") as pf:
-            json.dump(payload, pf, ensure_ascii=False)
-            pf.flush()
-            os.fsync(pf.fileno())
+        # Write payload JSON (a GET request has no body)
+        if not is_get:
+            payload_path = os.path.join(tmpdir, "payload.json")
+            with open(payload_path, "w", encoding="utf-8") as pf:
+                json.dump(payload, pf, ensure_ascii=False)
+                pf.flush()
+                os.fsync(pf.fileno())
 
         # Determine user agent (prefer _ctx if present, then config.Pilot)
         try:
@@ -1152,7 +1263,8 @@ def send_request_with_token_via_curl_config(  # noqa: C901  # pylint: disable=to
         headers: dict[str, str] = {}
         headers["User-Agent"] = user_agent
         headers["Accept"] = "application/json"
-        headers["Content-Type"] = "application/json"
+        if not is_get:
+            headers["Content-Type"] = "application/json"
         # NOTE: Do NOT add a default Origin header here. If the server requires an Origin header,
         # the caller should pass it explicitly in extra_headers.
 
@@ -1168,14 +1280,7 @@ def send_request_with_token_via_curl_config(  # noqa: C901  # pylint: disable=to
             headers["Authorization"] = f"Bearer {token}"
 
         # Build curl config lines (use --config so url is inside the config)
-        config_lines: list[str] = [f'url = "{url}"']
-        for k, v in headers.items():
-            # Escape any double quotes in header values for the config file
-            safe_val = v.replace('"', '\\"')
-            config_lines.append(f'header = "{k}: {safe_val}"')
-
-        config_lines.append(f'data = @{payload_path}')
-        config_lines.append("request = POST")
+        config_lines = _curl_config_lines(url, headers, payload_path)
 
         # Write curl config
         config_path = os.path.join(tmpdir, "curl_request.config")
@@ -1218,13 +1323,9 @@ def send_request_with_token_via_curl_config(  # noqa: C901  # pylint: disable=to
             curl_cmd.extend(["--cacert", cacertfile])
 
         # Include client cert/key unless explicitly token-only or the file is a
-        # GSI proxy.  Passing a proxy to curl --cert fails on unpatched OpenSSL
-        # (proxy-certificate extensions are rejected), causing TLS handshake errors.
-        _certfile_is_proxy = is_proxy_certificate(certfile or "")
-        if not use_token_only and certfile and not _certfile_is_proxy:
-            curl_cmd.extend(["--cert", certfile])
-        if not use_token_only and keyfile and not _certfile_is_proxy:
-            curl_cmd.extend(["--key", keyfile])
+        # GSI proxy (unless allow_proxy_cert) - see _curl_cert_options()
+        cert_options, curl_env = _curl_cert_options(certfile, keyfile, use_token_only, allow_proxy_cert)
+        curl_cmd.extend(cert_options)
 
         curl_cmd.extend(["--config", config_path])
 
@@ -1237,7 +1338,7 @@ def send_request_with_token_via_curl_config(  # noqa: C901  # pylint: disable=to
         except Exception:  # pylint: disable=broad-exception-caught
             logger.info("executing curl fallback (command hidden)")
 
-        proc = subprocess.run(curl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        proc = subprocess.run(curl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, env=curl_env)
         stdout = proc.stdout or ""
         stderr = proc.stderr or ""
         retcode = proc.returncode
@@ -1414,7 +1515,12 @@ def send_request(pandaserver: str, update_function: str, data: dict, job: JobDat
     logger.debug(f"update_function = {update_function}, path = {path}")
 
     # first try the new request2 method based on urllib. If that fails, revert to the old request method using curl
-    res = _send_request2(path, data)
+    # (directly, if urllib TLS is known not to work on this node)
+    if urllib_tls_broken():
+        logger.info("urllib TLS does not work on this node - will send the request with curl")
+        res = None
+    else:
+        res = _send_request2(path, data)
 
     # The server rejected the authentication (and any X.509 failover failed). The curl fallback
     # would only resend the same token, so it is skipped.
@@ -1460,17 +1566,21 @@ def get_panda_server(url: str, port: int, update_server: bool = True) -> str:
     """Resolve and optionally randomise the PanDA server URL.
 
     When *url* is non-empty it is parsed and normalised; otherwise the value
-    from the pilot config is used.  If *update_server* is ``True`` (default)
-    the hostname ``pandaserver.cern.ch`` is replaced with a randomly chosen
-    IP address resolved via DNS, providing basic load balancing.
+    from the pilot config is used.  The hostname ``pandaserver.cern.ch`` is
+    then replaced with the host name of a randomly chosen server behind that
+    DNS alias, providing basic load balancing.  The randomisation is skipped
+    if *update_server* is ``False``, or if it has been disabled with the
+    pilot option ``--no-server-randomization`` (e.g. for sites where an
+    outbound proxy only allows ``pandaserver.cern.ch``).
 
     Args:
         url: Server URL from pilot options (port may be embedded or supplied
             separately); pass an empty string to use the config default.
         port: Port number to embed in the URL when not already present in
             *url*.
-        update_server: If ``True``, attempt DNS randomisation of the default
-            PanDA server address.
+        update_server: ``False`` if the pilot does not update the server
+            (pilot option ``--noserverupdate``), in which case no DNS
+            randomisation is attempted.
 
     Returns:
         Fully-qualified server URL string ready for use in requests.
@@ -1503,6 +1613,25 @@ def get_panda_server(url: str, port: int, update_server: bool = True) -> str:
     if not update_server:
         return pandaserver
 
+    if not pilot_cache.randomize_server:
+        logger.debug(f'server randomization is disabled - will use {pandaserver}')
+        return pandaserver
+
+    return randomize_panda_server(pandaserver)
+
+
+def randomize_panda_server(pandaserver: str) -> str:
+    """Replace ``pandaserver.cern.ch`` in *pandaserver* with the host name of a randomly chosen server behind it.
+
+    The servers are found via DNS.  If the lookup fails, *pandaserver* is returned unchanged.  A URL that does
+    not contain ``pandaserver.cern.ch`` is also returned unchanged.
+
+    Args:
+        pandaserver: Fully-qualified server URL, e.g. ``'https://pandaserver.cern.ch:25443'``.
+
+    Returns:
+        The server URL with the alias replaced, e.g. ``'https://aipanda094.cern.ch:25443'``.
+    """
     # set a timeout to prevent potential hanging due to problems with DNS resolution, or if the DNS
     # server is slow to respond
     socket.setdefaulttimeout(config.Pilot.http_maxtime)
@@ -1726,15 +1855,72 @@ def get_auth_token_content2(auth_token: str, key: bool = False) -> str:
     return auth_token_content
 
 
+def create_ipv4_connection(address: tuple[str, int], timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+                           source_address: tuple[str, int] | None = None, **_kwargs: Any) -> socket.socket:
+    """Connect to *address* over IPv4 only; a drop-in replacement for :func:`socket.create_connection`.
+
+    All IPv4 addresses of the host are tried in turn, as :func:`socket.create_connection` does for
+    all address families.
+
+    Args:
+        address: ``(host, port)`` tuple.
+        timeout: Socket time-out in seconds (the global default when not given).
+        source_address: Optional ``(host, port)`` to bind to before connecting.
+        **_kwargs: Ignored (e.g. ``all_errors`` in Python >= 3.11).
+
+    Returns:
+        The connected socket.
+
+    Raises:
+        OSError: If the host has no IPv4 address or no connection could be made.
+    """
+    host, port = address
+    error = None
+    for family, socktype, proto, _, sockaddr in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            error = exc
+            if sock is not None:
+                sock.close()
+
+    raise error if error else OSError(f"no IPv4 address found for {host}")
+
+
+class _IPv4HTTPConnection(http_client.HTTPConnection):
+    """HTTP connection that connects over IPv4 only."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        """Initialise the connection and replace its connect function."""
+        super().__init__(*args, **kwargs)
+        self._create_connection = create_ipv4_connection
+
+
+class _IPv4HTTPSConnection(http_client.HTTPSConnection):
+    """HTTPS connection that connects over IPv4 only (also to an HTTP proxy, for CONNECT tunnels)."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        """Initialise the connection and replace its connect function."""
+        super().__init__(*args, **kwargs)
+        self._create_connection = create_ipv4_connection
+
+
 class IPv4HTTPHandler(urllib.request.HTTPHandler):
     """urllib HTTP handler that forces connections to use IPv4 (``AF_INET``).
 
-    Install via :func:`install_ipv4_opener` to override the default opener
-    when the environment variable ``PILOT_IP_VERSION`` is ``'IPv4'``.
+    Used by :func:`install_ipv4_opener` and :func:`open_url` when the environment
+    variable ``PILOT_IP_VERSION`` is ``'IPv4'``.
     """
 
-    def http_open(self, req: object) -> object:
-        """Open an HTTP connection, forcing IPv4 via ``_create_connection``.
+    def http_open(self, req: urllib.request.Request) -> Any:
+        """Open an HTTP connection over IPv4.
 
         Args:
             req: urllib request object.
@@ -1742,21 +1928,57 @@ class IPv4HTTPHandler(urllib.request.HTTPHandler):
         Returns:
             HTTP response object.
         """
-        return self.do_open(self._create_connection, req)
+        return self.do_open(_IPv4HTTPConnection, req)
 
-    def _create_connection(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
-        # family= was removed from socket.create_connection in Python 3.12;
-        # force IPv4 by binding to a pre-created AF_INET socket instead.
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            sock.settimeout(timeout)
-            if source_address:
-                sock.bind(source_address)
-            sock.connect((host, port or 80))
-        except Exception:
-            sock.close()
-            raise
-        return sock
+
+class IPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    """urllib HTTPS handler that forces connections to use IPv4 (``AF_INET``).
+
+    Used by :func:`install_ipv4_opener` and :func:`open_url` when the environment
+    variable ``PILOT_IP_VERSION`` is ``'IPv4'``.
+    """
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        """Open an HTTPS connection over IPv4, using the handler's SSL context.
+
+        Args:
+            req: urllib request object.
+
+        Returns:
+            HTTP response object.
+        """
+        return self.do_open(_IPv4HTTPSConnection, req, context=self._context)
+
+
+def ipv4_forced() -> bool:
+    """Return ``True`` if server communication must use IPv4 (``PILOT_IP_VERSION=IPv4``).
+
+    Returns:
+        ``True`` if IPv4 is forced, ``False`` if the system's address selection is used.
+    """
+    return os.environ.get("PILOT_IP_VERSION") == "IPv4"
+
+
+def open_url(req: urllib.request.Request | str, context: ssl.SSLContext | None = None, timeout: Any = None) -> Any:
+    """Open *req* like :func:`urllib.request.urlopen`, over IPv4 only when :func:`ipv4_forced`.
+
+    ``urlopen(req, context=...)`` builds a fresh opener and ignores any opener installed with
+    :func:`urllib.request.install_opener`, so IPv4 must be forced per request.
+
+    Args:
+        req: Request object or URL.
+        context: SSL context for HTTPS, or ``None`` for the default.
+        timeout: Socket time-out in seconds; ``None`` means the global default.
+
+    Returns:
+        The response object (the caller must close it, e.g. with ``with``).
+    """
+    _timeout = socket._GLOBAL_DEFAULT_TIMEOUT if timeout is None else timeout
+    if ipv4_forced():
+        opener = urllib.request.build_opener(IPv4HTTPSHandler(context=context), IPv4HTTPHandler())
+        return opener.open(req, timeout=_timeout)
+
+    return urllib.request.urlopen(req, context=context, timeout=_timeout)
 
 
 def _merge_query(url: str, params: dict[str, Any]) -> str:
@@ -2085,18 +2307,17 @@ def request2(url: str = "", *, params: dict[str, Any | None] = None, json_body: 
         ssl_context.check_hostname = False
         ssl_context.verify_mode = ssl.CERT_NONE
 
-    # IP family handling
+    # IP family handling (open_url() forces IPv4 when PILOT_IP_VERSION is IPv4)
     if ipv == "IPv4":
         logger.info("will use IPv4 in server communication")
-        install_ipv4_opener()
     else:
-        logger.info("will use IPv6 in server communication")
+        logger.info("will use the system default IP version in server communication (IPv4 not forced)")
 
     # Send request
     ret_text: str | None = None
     try:
         logger.debug("sending request to server")
-        with urllib.request.urlopen(req, context=ssl_context, timeout=request_timeout) as response:
+        with open_url(req, context=ssl_context, timeout=request_timeout) as response:
             logger.info(f"response.status={response.status}, response.reason={response.reason}")
             ret_text = response.read().decode("utf-8")
         logger.debug("sent request to server")
@@ -2130,7 +2351,7 @@ def request2(url: str = "", *, params: dict[str, Any | None] = None, json_body: 
                 payload_retry = json.dumps(json_body).encode("utf-8")
                 logger.debug(f"retry JSON payload preview: {payload_retry.decode('utf-8', errors='replace')[:1024]}")
                 req_retry = urllib.request.Request(url, data=payload_retry, headers=headers_retry, method=method)
-                with urllib.request.urlopen(req_retry, context=ssl_context, timeout=request_timeout) as response:
+                with open_url(req_retry, context=ssl_context, timeout=request_timeout) as response:
                     logger.info(f"[retry no-gzip] response.status={response.status}, response.reason={response.reason}")
                     ret_text = response.read().decode("utf-8")
                 logger.debug("sent retry (no-gzip) to server")
@@ -2145,6 +2366,7 @@ def request2(url: str = "", *, params: dict[str, Any | None] = None, json_body: 
             ssl.SSLError) as exc:
         ret = f"failed to send request: {exc}"
         logger.warning(ret)
+        note_tls_failure(exc)
         return ret
 
     # any response means that the server accepted the authentication
@@ -2242,6 +2464,100 @@ def is_token_rejection(res: Any) -> bool:
     return isinstance(res, str) and TOKEN_REJECTED in res
 
 
+def note_tls_failure(exc: BaseException) -> None:
+    """Remember that urllib's TLS does not work on this node if *exc* is a TLS handshake time-out.
+
+    Seen at LRZ with a Python built against its own OpenSSL (PanDA ID 7454468472): every TLS
+    handshake made by urllib timed out, while curl (system OpenSSL) reached the same servers in
+    under a second. Once set, requests that have a curl fallback go straight to curl (see
+    :func:`request2_with_curl_fallback`), instead of losing the full time-out on every request.
+    Requests without a curl fallback still use urllib. Only a handshake time-out sets the flag.
+
+    Args:
+        exc: Exception raised by urllib.
+    """
+    if pilot_cache.urllib_tls_broken:
+        return
+
+    text = f"{getattr(exc, 'reason', '')} {exc}".lower()
+    if TLS_HANDSHAKE_TIMEOUT in text:
+        pilot_cache.urllib_tls_broken = True
+        logger.warning(f"TLS handshake timed out in urllib (Python {platform.python_version()}, {ssl.OPENSSL_VERSION}) - "
+                       "server requests that have a curl fallback will now use curl directly")
+
+
+def urllib_tls_broken() -> bool:
+    """Return ``True`` if a urllib TLS handshake has timed out earlier (see :func:`note_tls_failure`).
+
+    Returns:
+        ``True`` if requests with a curl fallback should go straight to curl.
+    """
+    return bool(pilot_cache.urllib_tls_broken)
+
+
+def is_transport_failure(res: Any) -> bool:
+    """Return ``True`` if *res* from :func:`request2` means the request did not get a usable response.
+
+    An empty response or an error string (``"failed to send request: ..."``) is a failure that a
+    curl retry may fix. A rejected authentication is not, since curl would resend the same token.
+
+    Args:
+        res: Return value from :func:`request2`.
+
+    Returns:
+        ``True`` if a curl fallback should be tried.
+    """
+    if is_token_rejection(res):
+        return False
+    if not res:
+        return True
+
+    return isinstance(res, str) and res.startswith("failed to send request")
+
+
+def request2_with_curl_fallback(url: str, *, params: dict[str, Any] | None = None, json_body: dict[str, Any] | None = None,
+                                method: str | None = None, panda: bool = True, ipv: str | None = None,
+                                plain: bool = False) -> Any:
+    """Send a request with :func:`request2` (urllib) and retry it with curl if it failed in transport.
+
+    If urllib TLS is known to be broken on this node (:func:`urllib_tls_broken`), the request is
+    sent with curl directly. A rejected authentication is returned as is (no curl retry).
+
+    Args:
+        url: Full URL.
+        params: Query parameters (for GET requests).
+        json_body: JSON body (implies POST unless *method* says otherwise).
+        method: HTTP method; inferred from *json_body* when ``None``.
+        panda: If ``True``, urllib uses OIDC token authentication when available. curl always
+            uses the token when one is configured.
+        ipv: IP version for curl; ``None`` means ``PILOT_IP_VERSION``.
+        plain: If ``True``, a dict returned by curl is returned as a JSON string.
+
+    Returns:
+        The response from :func:`request2`, or from :func:`request` after a fallback.
+    """
+    if urllib_tls_broken():
+        logger.info("urllib TLS does not work on this node - will send the request with curl")
+    else:
+        try:
+            res = request2(url, params=params, json_body=json_body, method=method, panda=panda)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.warning(f"exception caught in request2(): {exc}")
+            res = None
+
+        if is_token_rejection(res):
+            logger.warning(f"the server rejected the authentication (curl fallback skipped): {res}")
+            return res
+        if not is_transport_failure(res):
+            return res
+        logger.warning(f"request2() failed - will try curl: {res}")
+
+    _method = (method or ("POST" if json_body is not None else "GET")).upper()
+    data = params if _method == "GET" else json_body
+
+    return request(url, data=data, plain=plain, ipv=ipv, method=_method)
+
+
 def x509_failover_available(min_lifetime: int = 0) -> bool:
     """Return ``True`` if the pilot's X.509 proxy can be used instead of the OIDC token.
 
@@ -2267,7 +2583,7 @@ def x509_failover_available(min_lifetime: int = 0) -> bool:
 
 
 def send_x509_request(url: str, data_bytes: bytes | None = None, headers: dict[str, str] | None = None,
-                      method: str = "GET") -> tuple[bool, str]:
+                      method: str = "GET", timeout: float | None = None) -> tuple[bool, str]:
     """Send a request authenticated with the pilot's X.509 proxy (mutual TLS) and no token.
 
     Any ``Authorization`` and ``Origin`` headers are removed, since the PanDA server
@@ -2278,6 +2594,7 @@ def send_x509_request(url: str, data_bytes: bytes | None = None, headers: dict[s
         data_bytes: Request body (already encoded, possibly gzipped), or ``None``.
         headers: Request headers; ``Content-Encoding`` must match *data_bytes*.
         method: HTTP method.
+        timeout: Socket time-out in seconds; ``None`` means ``[Pilot] http_maxtime``.
 
     Returns:
         A tuple ``(ok, text)`` where *text* is the response body when *ok* is ``True``,
@@ -2300,7 +2617,7 @@ def send_x509_request(url: str, data_bytes: bytes | None = None, headers: dict[s
 
     req = urllib.request.Request(url, data=data_bytes, headers=_headers, method=method)
     try:
-        with urllib.request.urlopen(req, context=ssl_context, timeout=config.Pilot.http_maxtime) as response:
+        with open_url(req, context=ssl_context, timeout=timeout or config.Pilot.http_maxtime) as response:
             text = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         try:
@@ -2309,6 +2626,7 @@ def send_x509_request(url: str, data_bytes: bytes | None = None, headers: dict[s
             body = "<no body available>"
         return False, f"HTTP Error {exc.code}: {exc.reason}. Server response body: {body[:512]}"
     except OSError as exc:  # includes URLError, RemoteDisconnected, TimeoutError and SSLError
+        note_tls_failure(exc)
         return False, f"{exc}"
 
     return True, text
@@ -2351,9 +2669,12 @@ def _retry_with_x509(req: urllib.request.Request, data_bytes: bytes | None, fail
 def install_ipv4_opener() -> None:
     """Install a urllib opener that forces all connections to use IPv4.
 
-    Builds an opener with :class:`IPv4HTTPHandler` (and a proxy handler if
-    ``http_proxy``/``all_proxy`` are set in the environment) and registers it
-    as the global default opener via :func:`urllib.request.install_opener`.
+    Builds an opener with :class:`IPv4HTTPHandler` and :class:`IPv4HTTPSHandler`
+    (and a proxy handler if ``http_proxy``/``all_proxy`` are set in the environment)
+    and registers it as the global default opener via :func:`urllib.request.install_opener`.
+
+    Note: the global opener only applies to ``urlopen()`` calls without an SSL
+    context; requests with a context must use :func:`open_url`.
     """
     http_proxy = os.environ.get("http_proxy")
     all_proxy = os.environ.get("all_proxy")
@@ -2364,10 +2685,10 @@ def install_ipv4_opener() -> None:
             'https': http_proxy,
             'all': all_proxy
         })
-        opener = urllib.request.build_opener(proxy_handler, IPv4HTTPHandler())
+        opener = urllib.request.build_opener(proxy_handler, IPv4HTTPHandler(), IPv4HTTPSHandler())
     else:
         logger.info("no http_proxy found, will use IPv4 without proxy")
-        opener = urllib.request.build_opener(IPv4HTTPHandler())
+        opener = urllib.request.build_opener(IPv4HTTPHandler(), IPv4HTTPSHandler())
     urllib.request.install_opener(opener)
 
 
@@ -2447,7 +2768,7 @@ def request3(url: str, data: dict = None) -> str:
     return ret
 
 
-def upload_file(url: str, path: str) -> bool:
+def upload_file(url: str, path: str, timeout: float = 20) -> bool:
     """Upload the contents of a local file to *url* via HTTP POST.
 
     Reads the file as raw bytes and sends it with ``Content-Type:
@@ -2457,6 +2778,8 @@ def upload_file(url: str, path: str) -> bool:
     Args:
         url: Destination URL for the POST request.
         path: Local filesystem path of the file to upload.
+        timeout: Socket timeout in seconds, applied to the connection and to
+            each later send/receive on it (default 20).
 
     Returns:
         ``True`` if the server responded with ``'ok'``, ``False`` otherwise.
@@ -2474,20 +2797,19 @@ def upload_file(url: str, path: str) -> bool:
     # Define request object
     req = urllib.request.Request(url, data=file_content, headers=headers, method='POST')
 
-    # Set timeouts
-    req.timeout = 20
-    req.socket_timeout = 120
-
     # Perform the request
+    # note: the timeout must be passed to urlopen() - attributes set on the Request object (e.g. req.timeout)
+    # are ignored. OSError covers URLError (incl. HTTPError), ssl.SSLError, TimeoutError/socket.timeout and
+    # connection resets, and HTTPException covers the http.client protocol errors (incl. RemoteDisconnected)
     ret = 'notok'
     try:
-        with urllib.request.urlopen(req) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             response_data = response.read()
             # Handle response
-            ret = response_data.decode('utf-8')
-    except (urllib.error.URLError, http_client.RemoteDisconnected, ssl.SSLError) as e:
+            ret = response_data.decode('utf-8', errors='replace')
+    except (OSError, http_client.HTTPException) as e:
         # Handle URL errors
-        logger.warning(f"exception caught in urlopen: {e}")
+        logger.warning(f"exception caught in urlopen ({type(e).__name__}): {e}")
         ret = str(e)
 
     if ret == 'ok':
@@ -2525,11 +2847,17 @@ def download_file(url: str, timeout: int = 20, headers: dict = None) -> str:
     req = urllib.request.Request(url, headers=headers)
 
     # download the file
+    # note: urlopen() wraps connection-phase failures in URLError, but failures while reading the
+    # response body are raised unwrapped: a socket read time-out raises TimeoutError (socket.timeout
+    # on Python < 3.10), a dropped connection raises ConnectionResetError, and a short body raises
+    # http.client.IncompleteRead. OSError covers URLError, ssl.SSLError and all socket-level errors,
+    # and HTTPException covers the http.client protocol errors (incl. RemoteDisconnected)
     try:
-        with urllib.request.urlopen(req, context=ctx.ssl_context, timeout=timeout) as response:
+        with open_url(req, context=ctx.ssl_context, timeout=timeout) as response:
             content = response.read()
-    except (urllib.error.URLError, http_client.RemoteDisconnected, ssl.SSLError) as exc:
-        logger.warning(f"error occurred with urlopen: {getattr(exc, 'reason', exc)}")
+    except (OSError, http_client.HTTPException) as exc:
+        logger.warning(f"error occurred with urlopen ({type(exc).__name__}): {getattr(exc, 'reason', exc)}")
+        note_tls_failure(exc)
         # Handle the error, set content to None or handle as needed
         content = ""
 
@@ -2618,21 +2946,51 @@ def refresh_oidc_token(auth_token: str, auth_origin: str, url: str, port: int) -
     # now get the actual token content (used to authenticate the refresh call)
     content = ""
     auth_token_content = get_auth_token_content(auth_token)
-    if auth_token_content:
+    if not auth_token_content:
+        logger.warning(f"failed to get auth token content for {auth_token}")
+    elif not urllib_tls_broken():
         headers = get_headers(True, auth_token_content, auth_origin, content_type=None)
         content = download_file(server_command, headers=headers)
         if not content:
             logger.warning(f'failed to download data from "{url}" resource')
-    else:
-        logger.warning(f"failed to get auth token content for {auth_token}")
 
     # the token could not authenticate the refresh (e.g. it has expired) - try X.509 instead
-    if not content:
+    # (download_file() above may have found that urllib TLS does not work - then use curl)
+    if not content and not urllib_tls_broken():
         content = download_token_with_x509(server_command)
+    if not content and urllib_tls_broken():
+        content = download_token_with_curl(server_command, use_token=bool(auth_token_content))
     if not content:
         return False
 
     return handle_file_content(content, auth_token)
+
+
+def download_token_with_curl(server_command: str, use_token: bool = True) -> str:
+    """Download a new OIDC token with curl, used when urllib TLS does not work on this node.
+
+    The request is authenticated with the current token first (if *use_token*), then with the
+    pilot's X.509 proxy.
+
+    Args:
+        server_command: Full ``get_access_token`` URL (see :func:`get_token_refresh_command`).
+        use_token: If ``True``, try token authentication before X.509.
+
+    Returns:
+        The response text, or an empty string on failure.
+    """
+    attempts = [False, True] if use_token else [True]
+    for x509 in attempts:
+        if x509 and not x509_failover_available():
+            logger.warning("no X.509 proxy available - cannot download a new token with curl and X.509 authentication")
+            break
+        res = request(server_command, data={}, plain=True, method="GET", x509=x509)
+        # only accept a response that holds a token, so that a rejected token is retried with X.509
+        if isinstance(res, str) and not res.startswith("failed to send request") and _parse_token_response(res):
+            return res
+        logger.warning(f"failed to download a new token with curl ({'X.509' if x509 else 'token'} authentication): {res}")
+
+    return ""
 
 
 def _extract_token_from_refresh_response(payload: dict[str, Any]) -> str:
@@ -3136,15 +3494,16 @@ def get_memory_limits(url: str, port: int) -> dict:
     cmd = get_server_command(url, port, cmd="api/v1/metaconfig/get_resource_types")
 
     try:
-        response = request2(cmd, panda=True)
+        response = request2_with_curl_fallback(cmd, method="GET", panda=True)
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        logger.warning(f'exception caught in request2() while getting resource types: {exc}')
+        logger.warning(f'exception caught while getting resource types: {exc}')
         return {}
 
     logger.debug(f"response from {cmd} = {response}")
 
-    if not response:
-        logger.warning(f'failed to get memory limits from {cmd}')
+    # an empty response, an error string or a rejected token
+    if is_transport_failure(response) or is_token_rejection(response):
+        logger.warning(f'failed to get memory limits from {cmd}: {response}')
         return {}
 
     # Convert to dict if needed

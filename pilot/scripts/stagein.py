@@ -41,6 +41,7 @@ from pilot.util.filehandling import (
     write_json,
     read_json,
 )
+from pilot.util.https import https_setup
 from pilot.util.loggingsupport import establish_logging
 from pilot.util.tracereport import (
     TraceReport,
@@ -447,6 +448,8 @@ if __name__ == '__main__':
                                eventType=args.eventtype, workdir=args.workdir)
     job = Job(produserid=args.produserid, jobid=args.jobid, taskid=args.taskid, jobdefinitionid=args.jobdefinitionid)
     trace_report.init(job)
+
+    https_setup()  # the X.509 proxy is needed for the RSE status download (CRIC API)
 
     try:
         infoservice = InfoService()

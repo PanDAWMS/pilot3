@@ -124,7 +124,7 @@ def wrapper(executable: str, **kwargs: Any) -> Callable[..., Any]:
         fctn = alrb_wrapper
     else:
         fctn = container_wrapper
-    return fctn(executable, workdir, job=job)
+    return fctn(executable, workdir, job=job, inference_file_prepared=kwargs.get('inference_file_prepared', False))
 
 
 def extract_platform_and_os(platform: str) -> str:
@@ -678,7 +678,7 @@ def get_container_options(container_options: str, workdir: str = '') -> str:
     return opts
 
 
-def alrb_wrapper(cmd: str, workdir: str, job: JobData = None) -> str:
+def alrb_wrapper(cmd: str, workdir: str, job: JobData = None, inference_file_prepared: bool = False) -> str:
     """Wrap the given command with the special ALRB setup for containers.
 
     E.g. cmd = /bin/bash hello_world.sh
@@ -691,6 +691,7 @@ def alrb_wrapper(cmd: str, workdir: str, job: JobData = None) -> str:
         cmd: command to be executed in a container.
         workdir: (not used).
         job: job object.
+        inference_file_prepared: True only for main payload launch with a prepared inference file.
 
     Returns:
         str: prepended command with singularity/apptainer execution command.
@@ -771,21 +772,9 @@ def alrb_wrapper(cmd: str, workdir: str, job: JobData = None) -> str:
         if job.preprocess and job.containeroptions:
             cmd = replace_last_command(cmd, job.containeroptions.get('containerExec'))
 
-        # write the full payload command to a script file
         container_script = config.Container.container_script
-        if cmd:
-            logger.info(f'command to be written to container script file:\n\n{container_script}:\n\n{cmd}\n')
-        else:
-            logger.warning('will not show container script file since the user token could not be obscured')
-        try:
-            write_file(os.path.join(job.workdir, container_script), cmd, mute=False)
-            os.chmod(os.path.join(job.workdir, container_script), 0o755)
-        except (FileHandlingFailure, OSError) as exc:
-            logger.warning(f'exception caught: {exc}')
+        if not _write_alrb_payload_script(job, container_script, cmd, inference_file_prepared):
             return ""
-
-        # also store the command string in the job object
-        job.command = cmd
 
         # add atlasLocalSetup command + options (overwrite the old cmd since the new cmd is the containerised version)
         cmd = add_asetup(job, alrb_setup, queuedata.is_cvmfs, release_setup, container_script, queuedata.container_options)
@@ -810,6 +799,40 @@ def alrb_wrapper(cmd: str, workdir: str, job: JobData = None) -> str:
         logger.warning('container name not defined in CRIC')
 
     return cmd
+
+
+def _write_alrb_payload_script(job: JobData, container_script: str, cmd: str, inference_file_prepared: bool) -> bool:
+    """Write the payload script and record its command after a successful write.
+
+    Args:
+        job: job object.
+        container_script: payload script filename.
+        cmd: command to be written.
+        inference_file_prepared: True if the main payload needs the inference file.
+
+    Returns:
+        bool: True if the script was written and made executable.
+    """
+    # ALRB exposes the job workdir at /srv. For a prepared inference file,
+    # explicitly use that directory and fail before the transform if unreadable.
+    if inference_file_prepared:
+        cmd = 'cd /srv && test -r inference_service.json || exit 1;' + cmd
+
+    # write the full payload command to a script file
+    if cmd:
+        logger.info(f'command to be written to container script file:\n\n{container_script}:\n\n{cmd}\n')
+    else:
+        logger.warning('will not show container script file since the user token could not be obscured')
+    try:
+        write_file(os.path.join(job.workdir, container_script), cmd, mute=False)
+        os.chmod(os.path.join(job.workdir, container_script), 0o755)
+    except (FileHandlingFailure, OSError) as exc:
+        logger.warning(f'exception caught: {exc}')
+        return False
+
+    # also store the command string in the job object
+    job.command = cmd
+    return True
 
 
 def add_docker_login(cmd: str, pandasecrets: dict) -> str:
@@ -1031,7 +1054,7 @@ def remove_container_string(job_params: str) -> tuple[str, str]:
     return job_params, container_path
 
 
-def container_wrapper(cmd: str, workdir: str, job: JobData = None) -> str:
+def container_wrapper(cmd: str, workdir: str, job: JobData = None, inference_file_prepared: bool = False) -> str:
     """Prepend the given command with the singularity/apptainer execution command.
 
     E.g. cmd = /bin/bash hello_world.sh
@@ -1045,6 +1068,7 @@ def container_wrapper(cmd: str, workdir: str, job: JobData = None) -> str:
         cmd: command to be prepended.
         workdir: explicit work directory where the command should be executed (needs to be set for Singularity).
         job: job object.
+        inference_file_prepared: True only for main payload launch with a prepared inference file.
 
     Returns:
         str: prepended command with singularity execution command.
@@ -1078,7 +1102,10 @@ def container_wrapper(cmd: str, workdir: str, job: JobData = None) -> str:
         # Does the image exist?
         if image_path:
             # Prepend it to the given command
-            quote = shlex.quote(f'cd $workdir;pwd;{cmd}')
+            if inference_file_prepared:
+                quote = shlex.quote(f'cd "$workdir" && test -r inference_service.json || exit 1;pwd;{cmd}')
+            else:
+                quote = shlex.quote(f'cd $workdir;pwd;{cmd}')
             cmd = f"export workdir={workdir}; {container_name} --verbose exec {options} {image_path} " \
                   f"/bin/bash -c {quote}"
 
