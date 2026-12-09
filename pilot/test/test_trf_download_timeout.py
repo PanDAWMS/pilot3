@@ -377,8 +377,8 @@ class TestGetUrlopenOutput(unittest.TestCase):
 class TrfHandler(BaseHTTPRequestHandler):
     """Serve the transform at /trf/ok, and 404 for anything else."""
 
-    def do_get(self):  # pylint: disable=invalid-name
-        """Answer a GET request."""
+    def do_GET(self):  # noqa: N802  # pylint: disable=invalid-name
+        """Answer a GET request (the name is fixed by BaseHTTPRequestHandler, which dispatches on do_<METHOD>)."""
         if self.path.endswith("/ok"):
             body, code = b"#!/bin/bash\n", 200
         else:
