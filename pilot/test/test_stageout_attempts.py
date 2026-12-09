@@ -43,6 +43,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 from types import SimpleNamespace
@@ -107,6 +108,22 @@ def done(protocol: str = 'davs', adler32: str = '') -> tuple:
     return ('done', protocol, adler32)
 
 
+def slow(reason: str, protocol: str = 'root') -> tuple:
+    """Return a script step: every Rucio put try runs into its transfer time-out, then the upload fails.
+
+    The step sleeps for ``RUCIO_PUT_TRIES`` times the transfer time-out given to the client, as Rucio's
+    UploadClient._upload_item() does when each of its put tries is stopped by gfal at the transfer time-out.
+
+    Args:
+        reason: stateReason set by Rucio.
+        protocol: Last protocol tried.
+
+    Returns:
+        Script step.
+    """
+    return ('slow', reason, protocol)
+
+
 def early(error: BaseException) -> tuple:
     """Return a script step: the client raises before creating the trace.
 
@@ -140,6 +157,9 @@ class _FakeUploadClient:  # pylint: disable=too-few-public-methods
             raise step[1]
         trace = {'clientState': None, 'stateReason': '', 'remoteSite': item['rse'], 'protocol': None}
         traces_copy_out.append(trace)
+        if step[0] == 'slow':
+            time.sleep(rucio_copytool.RUCIO_PUT_TRIES * item['transfer_timeout'])
+            step = ('failed', step[1], step[2], NO_FILES_UPLOADED)
         if step[0] == 'done':
             trace.update(clientState='DONE', protocol=step[1])
             if summary_file_path:
@@ -909,6 +929,103 @@ class TestUpdateServerTraceSnapshot(unittest.TestCase):
                 patch.object(telemetry, 'send_pilot_telemetry') as send:
             job_module.update_server(job, args)
         self.assertIsNone(send.call_args[1]['trace_snapshot'])
+
+
+# ---------------------------------------------------------------------------
+# time-out budget: a slow first attempt must leave time for the retry (PanDA job 7467254310)
+# ---------------------------------------------------------------------------
+
+
+INCIDENT_FILESIZE = 19900131  # DAOD_EGAM3.53900707._002198.pool.root.1
+INCIDENT_TIMEOUT_REASON = 'copy command timed out: TimeoutException: Timeout reached, timeout=858 seconds'
+
+
+class TestStageOutTimeouts(unittest.TestCase):
+    """The Rucio put time-out and the overall time-out returned by get_stageout_timeouts()."""
+
+    def test_incident_values(self):
+        """Job 7467254310: 419 s are shared by Rucio's two put tries; the overall time-out covers two attempts."""
+        self.assertEqual(rucio_copytool.get_stageout_timeouts(INCIDENT_FILESIZE, 2), (209, 1096))
+
+    def test_single_attempt(self):
+        """One attempt gets one attempt budget."""
+        self.assertEqual(rucio_copytool.get_stageout_timeouts(INCIDENT_FILESIZE, 1), (209, 548))
+
+    def test_attempts_below_one(self):
+        """A non-positive number of attempts still gets the budget of one attempt."""
+        self.assertEqual(rucio_copytool.get_stageout_timeouts(INCIDENT_FILESIZE, 0), (209, 548))
+
+    def test_largest_file(self):
+        """The 3 h file-size cap is shared by the put tries too."""
+        self.assertEqual(rucio_copytool.get_stageout_timeouts(10 ** 12, 2)[0], 3 * 3600 // 2)
+
+    def test_every_attempt_fits(self):
+        """For any size and number of attempts, each attempt's worst case fits its share of the overall time-out."""
+        for filesize in (0, 1, 999999, INCIDENT_FILESIZE, 5 * 10 ** 9, 10 ** 12):
+            for attempts in (1, 2, 3):
+                put_timeout, overall = rucio_copytool.get_stageout_timeouts(filesize, attempts)
+                worst_attempt = rucio_copytool.RUCIO_PUT_TRIES * (put_timeout + rucio_copytool.GFAL_WATCHDOG_GRACE)
+                self.assertGreater(overall, attempts * worst_attempt, (filesize, attempts))
+                self.assertLessEqual(rucio_copytool.RUCIO_PUT_TRIES * put_timeout,
+                                     rucio_copytool.get_timeout(filesize), (filesize, attempts))
+
+
+class TestSlowFirstAttempt(_CopyOutTestCase):
+    """Job 7467254310: the first upload attempt used both Rucio put tries and the pilot never retried."""
+
+    def setUp(self):
+        """Shrink the time-outs to seconds: a 2 s file-size time-out, no watchdog grace, a 1 s margin."""
+        super().setUp()
+        self.timeouts = [
+            patch.object(rucio_copytool, 'get_timeout', return_value=2),
+            patch.object(rucio_copytool, 'GFAL_WATCHDOG_GRACE', 0),
+            patch.object(rucio_copytool, 'STAGEOUT_TIMEOUT_MARGIN', 1),
+        ]
+        for _patch in self.timeouts:
+            _patch.start()
+
+    def tearDown(self):
+        """Restore the time-outs."""
+        for _patch in reversed(self.timeouts):
+            _patch.stop()
+        super().tearDown()
+
+    def test_retried_after_slow_attempt(self):
+        """The second attempt runs within the overall time-out and the file is transferred."""
+        fspec = self.copy_out([slow(INCIDENT_TIMEOUT_REASON), done('root')])
+        self.assertEqual((fspec.status, fspec.stageout_attempts), ('transferred', 2))
+        self.assertEqual([call['transfer_timeout'] for call in _FakeUploadClient.calls], [1, 1])
+        traces = self.sent_bulk[0]
+        self.assertEqual([trace['clientState'] for trace in traces], ['STAGEOUT_ATTEMPT_FAILED', 'DONE'])
+
+    def test_both_attempts_slow(self):
+        """When both attempts are slow, the error is the last attempt's own error, not the overall time-out."""
+        with self.assertRaises(PilotException) as ctx:
+            self.copy_out([slow(INCIDENT_TIMEOUT_REASON), slow(INCIDENT_REASON)])
+        self.assertNotIn('Timeout reached', str(ctx.exception))
+        self.assertEqual(len(_FakeUploadClient.calls), 2)
+
+
+class TestCopyOutBudget(_CopyOutTestCase):
+    """copy_out() sets an overall time-out that covers every Rucio put try of every attempt.
+
+    Job 7467254310 broke this: 858 s overall for 2 attempts of 2 Rucio put tries of 419 s each.
+    """
+
+    def test_overall_timeout_covers_all_put_tries(self):
+        """The overall time-out exceeds attempts x put tries x the transfer time-out given to Rucio."""
+        budgets = []
+        real_timeout = rucio_copytool.timeout
+
+        def capture(seconds, timer=None):
+            budgets.append(seconds)
+            return real_timeout(seconds, timer)
+
+        with patch.object(rucio_copytool, 'timeout', side_effect=capture):
+            fspec = self.copy_out([done()])
+        self.assertEqual(fspec.status, 'transferred')
+        put_timeout = _FakeUploadClient.calls[0]['transfer_timeout']
+        self.assertGreater(budgets[0], int(self.attempts) * rucio_copytool.RUCIO_PUT_TRIES * put_timeout)
 
 
 class TestDefaultAttempts(unittest.TestCase):
