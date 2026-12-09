@@ -102,6 +102,7 @@ from .auxiliary import (  # pylint: disable=wrong-import-position
     mask_sensitive_response,
     set_pilot_state
 )
+from .common import get_maxtime_diag  # pylint: disable=wrong-import-position
 from .config import config  # pylint: disable=wrong-import-position
 from .constants import get_pilot_version  # pylint: disable=wrong-import-position
 from .filehandling import (  # pylint: disable=wrong-import-position
@@ -813,7 +814,7 @@ def send_update(update_function: str, data: dict[str, Any], url: str, port: int,
             job.completed = True
             msg = "the max batch system time limit has been reached"
             logger.warning(msg)
-            job.piloterrorcodes, job.piloterrordiags = errors.add_error_code(errors.REACHEDMAXTIME, msg=msg)
+            job.piloterrorcodes, job.piloterrordiags = errors.add_error_code(errors.REACHEDMAXTIME, msg=get_maxtime_diag(msg))
             add_error_codes(data, job)
 
     # Prevent delayed heartbeats after completion (as in your current code)

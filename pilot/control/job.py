@@ -86,6 +86,7 @@ from pilot.util.auxiliary import (
     set_pilot_state,
 )
 from pilot.util.common import (
+    get_maxtime_diag,
     should_abort,
     was_pilot_killed
 )
@@ -737,7 +738,7 @@ def send_state(job: Any, args: Any, state: str, xml: str = "", metadata: str = "
     if os.environ.get('REACHED_MAXTIME', None):
         msg = 'the max batch system time limit has been reached'
         logger.warning(msg)
-        job.piloterrorcodes, job.piloterrordiags = errors.add_error_code(errors.REACHEDMAXTIME, msg=msg)
+        job.piloterrorcodes, job.piloterrordiags = errors.add_error_code(errors.REACHEDMAXTIME, msg=get_maxtime_diag(msg))
         set_pilot_state(job=job, state='failed')
 
     state = get_proper_state(job, state)
@@ -4521,7 +4522,8 @@ def job_monitor(queues: namedtuple, traces: Any, args: object) -> None:  # noqa:
                         log_transfer = get_job_status(jobs[i], 'LOG_TRANSFER')
                         if log_transfer == LOG_TRANSFER_NOT_DONE:
                             set_pilot_state(job=jobs[i], state='failed')
-                            jobs[i].piloterrorcodes, jobs[i].piloterrordiags = errors.add_error_code(errors.REACHEDMAXTIME)
+                            jobs[i].piloterrorcodes, jobs[i].piloterrordiags = errors.add_error_code(errors.REACHEDMAXTIME,
+                                                                                                     msg=get_maxtime_diag())
                             logger.info('ordering log transfer before setting graceful_stop')
                             order_log_transfer(queues, jobs[i])
 
@@ -4532,7 +4534,8 @@ def job_monitor(queues: namedtuple, traces: Any, args: object) -> None:  # noqa:
 
                     if error_code:
                         set_pilot_state(job=jobs[i], state='failed')
-                        jobs[i].piloterrorcodes, jobs[i].piloterrordiags = errors.add_error_code(error_code)
+                        diag = get_maxtime_diag() if error_code == errors.REACHEDMAXTIME else None
+                        jobs[i].piloterrorcodes, jobs[i].piloterrordiags = errors.add_error_code(error_code, msg=diag)
                         # Do not set job.completed=True here: is_final_update() gates the final update on
                         # LOG_TRANSFER being done/failed. Setting completed=True before the log has been
                         # staged prevents the fail-safe (post-loop) from re-attempting the update.
@@ -4665,7 +4668,7 @@ def job_monitor(queues: namedtuple, traces: Any, args: object) -> None:  # noqa:
                 if not final_job.completed:
                     set_pilot_state(job=final_job, state='failed')
                     final_job.piloterrorcodes, final_job.piloterrordiags = errors.add_error_code(
-                        errors.REACHEDMAXTIME, msg='Reached maxtime'
+                        errors.REACHEDMAXTIME, msg=get_maxtime_diag('Reached maxtime')
                     )
                     # attempt log transfer before the final update, mirroring the in-loop
                     # REACHED_MAXTIME path (line ~3984). This covers jobs that were still
