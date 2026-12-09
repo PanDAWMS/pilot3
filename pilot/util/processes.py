@@ -17,7 +17,7 @@
 # under the License.
 #
 # Authors:
-# - Paul Nilsson, paul.nilsson@cern.ch, 2018-25
+# - Paul Nilsson, paul.nilsson@cern.ch, 2018-26
 
 """Process management utilities: monitoring, killing, and resource-usage tracking."""
 
@@ -46,7 +46,6 @@ from pilot.util.psutils import (
     is_zombie,
     list_processes_and_threads
 )
-from pilot.util.timer import timeout
 
 logger = logging.getLogger(__name__)
 
@@ -967,9 +966,6 @@ def reap_zombies(pid: int = -1) -> None:
     Args:
         pid: Process id. Use -1 for any child of the current process.
     """
-    max_timeout = 20
-
-    @timeout(seconds=max_timeout)
     def waitpid(pid: int = -1) -> None:
         """Reap zombie child processes using WNOHANG until none remain.
 
@@ -987,7 +983,8 @@ def reap_zombies(pid: int = -1) -> None:
                     logger.info(f'pid={_pid} exited with {exit_code}')
         except ChildProcessError:
             pass
-    logger.info(f'reaping zombies for max {max_timeout} seconds')
+    # no time-out wrapper: WNOHANG never blocks, and waitpid() must run in this process to reap its children
+    logger.info('reaping zombies')
     waitpid(pid)
 
 

@@ -84,6 +84,10 @@ errors = ErrorCodes()
 pilot_cache = get_pilot_cache()
 
 
+class InferencePreparationFailure(PilotException):
+    """The reserved ATLAS inference file could not be prepared safely."""
+
+
 class Executor:
     """Executor class for generic payloads."""
 
@@ -598,6 +602,21 @@ class Executor:
 
         return proc
 
+    @staticmethod
+    def prepare_payload_inference(job: JobData) -> bool:
+        """Prepare ATLAS inference configuration immediately before payload launch."""
+        if os.environ.get("PILOT_USER", "generic").lower() != "atlas":
+            return False
+        from pilot.user.atlas.inference import InferenceConfigurationError, prepare_job_inference
+
+        try:
+            return prepare_job_inference(job)
+        except InferenceConfigurationError as exc:
+            raise InferencePreparationFailure(str(exc), code=errors.PAYLOADEXECUTIONFAILURE) from exc
+        except OSError as exc:
+            raise InferencePreparationFailure("could not safely prepare inference_service.json in payload workdir",
+                                              code=errors.PAYLOADEXECUTIONFAILURE) from exc
+
     def run_payload(self, job: JobData, cmd: str, out: Any, err: Any) -> Any:
         """
         Set up and execute the main payload process.
@@ -619,6 +638,7 @@ class Executor:
 
         # add time for PILOT_PRE_PAYLOAD
         self.pre_payload(job)
+        inference_prepared = self.prepare_payload_inference(job)
 
         logger.info(f"\n\npayload execution command:\n\n{cmd}\n")
         try:
@@ -631,6 +651,7 @@ class Executor:
                 stderr=err,
                 cwd=job.workdir,
                 job=job,
+                inference_file_prepared=inference_prepared,
             )
         except Exception as error:
             logger.error(f"could not execute: {error}")
@@ -1144,7 +1165,10 @@ class Executor:
             # now run the main payload, when it finishes, run the postprocess (if necessary)
             # note: no need to run any main payload in HPO Horovod jobs on Kubernetes
             if os.environ.get("HARVESTER_HOROVOD", "") == "":
-                proc = self.run_payload(self.__job, cmd, self.__out, self.__err)
+                try:
+                    proc = self.run_payload(self.__job, cmd, self.__out, self.__err)
+                except InferencePreparationFailure as error:
+                    return error.get_error_code(), str(error)
                 if not proc:
                     # something went wrong, abort
                     exit_code = errors.UNKNOWNEXCEPTION

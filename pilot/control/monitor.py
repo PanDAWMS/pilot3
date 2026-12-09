@@ -52,7 +52,7 @@ from pilot.util.cgroups import (
     get_oom_deltas,
     monitor_cgroup
 )
-from pilot.util.common import is_pilot_check
+from pilot.util.common import format_epoch_utc, is_pilot_check
 from pilot.util.config import config
 from pilot.util.constants import MAX_KILL_WAIT_TIME
 # from pilot.util.container import execute
@@ -415,18 +415,47 @@ def run_shutdowntime_minute_check(time_since_start: int) -> bool:
             return False  # will be ignored
 
         # ignore shutdowntime if in the past (= set before the pilot started)
-        if shutdowntime < (now - time_since_start):
+        stale = shutdowntime < (now - time_since_start)
+        _log_new_shutdowntime(shutdowntime, now, grace_time, stale)
+        if stale:
             logger.debug(f'shutdowntime ({shutdowntime}) was set before pilot started - ignore it '
                          f'(now - time since start = {now - time_since_start})')
             return False  # will be ignored
 
         # did we pass, or are we close to the shutdowntime?
         if now > shutdowntime - grace_time:
-            logger.fatal(f'now={now}s - shutdowntime ({shutdowntime}s) minus grace time ({grace_time}s) has been '
-                         f'exceeded - time to abort pilot')
+            logger.fatal(f'now={now}s - shutdowntime ({shutdowntime}s = {format_epoch_utc(shutdowntime)}) minus '
+                         f'grace time ({grace_time}s) has been exceeded - time to abort pilot')
+            get_pilot_cache().shutdowntime_reached = shutdowntime  # used for the error diagnostics
             return True
 
     return False
+
+
+def _log_new_shutdowntime(shutdowntime: int, now: int, grace_time: int, stale: bool) -> None:
+    """Log the MachineFeatures shutdowntime once, when it is first seen or has changed.
+
+    The check runs once a minute, so only a new value is logged. Before, the shutdowntime only
+    appeared in the log when it aborted the pilot (PanDA ID 7465993113).
+
+    Args:
+        shutdowntime: shutdowntime in seconds since the epoch.
+        now: current time in seconds since the epoch.
+        grace_time: seconds before the shutdowntime at which the pilot is aborted.
+        stale: True if the shutdowntime was set before the pilot started (it is then ignored).
+    """
+    cache = get_pilot_cache()
+    if shutdowntime == cache.machinefeatures_shutdowntime:
+        return
+
+    cache.machinefeatures_shutdowntime = shutdowntime
+    path = os.environ.get('MACHINEFEATURES', '')
+    if stale:
+        logger.info(f'MachineFeatures shutdowntime={shutdowntime} ({format_epoch_utc(shutdowntime)}) found in {path} '
+                    f'- set before the pilot started, will be ignored')
+    else:
+        logger.info(f'MachineFeatures shutdowntime={shutdowntime} ({format_epoch_utc(shutdowntime)}) found in {path} '
+                    f'- the pilot will abort {grace_time} s before it (in {max(0, shutdowntime - grace_time - now)} s)')
 
 
 def reached_maxtime_abort(args: Any) -> None:

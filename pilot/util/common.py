@@ -17,14 +17,16 @@
 # under the License.
 #
 # Authors:
-# - Paul Nilsson, paul.nilsson@cern.ch, 2018-23
+# - Paul Nilsson, paul.nilsson@cern.ch, 2018-26
 
 """Common functions."""
 
 import os
 import logging
-from typing import Any
+import time
+from typing import Any, Optional
 
+from pilot.common.pilotcache import get_pilot_cache
 from pilot.util.config import config
 from pilot.util.constants import PILOT_KILL_SIGNAL
 from pilot.util.timing import get_time_since
@@ -73,6 +75,40 @@ def was_pilot_killed(timing: dict) -> bool:
         False otherwise.
     """
     return any(PILOT_KILL_SIGNAL in timing[i] for i in timing)
+
+
+def format_epoch_utc(epoch: int) -> str:
+    """Format an epoch time stamp as a UTC date and time string.
+
+    Args:
+        epoch: Time in seconds since the epoch.
+
+    Returns:
+        str: e.g. ``'2026-12-08 17:58:00 UTC'``.
+    """
+    return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(epoch))
+
+
+def get_maxtime_diag(default: Optional[str] = None) -> Optional[str]:
+    """Return the error diagnostics to report when the pilot aborts a job for reaching its time limit.
+
+    The same error code is used whether the batch system time limit or a site-announced node
+    shutdown (MachineFeatures shutdowntime) stopped the job. For PanDA ID 7465993113, the shutdown
+    was only visible in the pilot log, while the job page said 'Reached batch system time limit'.
+    When the shutdowntime was the cause, the diagnostics now say so and include the time.
+
+    Args:
+        default: Diagnostics to use when the abort was not caused by the shutdowntime. None means
+            that the standard error message for the error code is used.
+
+    Returns:
+        Optional[str]: error diagnostics (or the default).
+    """
+    shutdowntime = get_pilot_cache().shutdowntime_reached
+    if shutdowntime:
+        return f'Node shutdown announced by site (MachineFeatures shutdowntime={format_epoch_utc(shutdowntime)})'
+
+    return default
 
 
 def is_pilot_check(check: str = '') -> bool:

@@ -535,6 +535,14 @@ def add_server_args(parser: argparse.ArgumentParser) -> None:
         help="Use HTTPS protocol for communications with server",
     )
     parser.add_argument(
+        "--no-server-randomization",
+        dest="randomize_server",
+        action="store_false",
+        default=True,
+        help="Do not replace pandaserver.cern.ch with a randomly chosen PanDA server host name "
+             "(for sites where e.g. a proxy only allows pandaserver.cern.ch)",
+    )
+    parser.add_argument(
         "-g",
         "--baseurls",
         dest="baseurls",

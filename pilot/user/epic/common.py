@@ -39,8 +39,12 @@ from typing import Any
 
 from pilot.common.errorcodes import ErrorCodes
 from pilot.common.exception import TrfDownloadFailure
+from pilot.info import infosys
 from pilot.info.jobdata import JobData
-from pilot.util.auxiliary import get_resource_name
+from pilot.util.auxiliary import (
+    build_job_pilot_id,
+    get_resource_name,
+)
 from pilot.util.config import config
 from pilot.util.constants import (
     UTILITY_AFTER_PAYLOAD_FINISHED,
@@ -978,32 +982,21 @@ def allow_timefloor(submitmode: str) -> bool:
 def get_pilot_id(data: dict) -> str:
     """Get the pilot id from the environment variable GTAG.
 
-    Update if necessary (not for ATLAS since we want the same pilot id for all multi-jobs).
+    If GTAG is a URL, the PanDA job id may be appended to point to the job-specific
+    log directory: by default only on Perlmutter sites, overridable per queue with the
+    catchall key PILOTID_ADD_PANDAID=true|false. Otherwise, the same pilot id is used
+    for all jobs of a multi-job pilot.
 
     Args:
-        data: data dictionary.
+        data: data dictionary (uses job_id and site_name).
 
     Returns:
         str: pilot id.
     """
-    base_url = os.environ.get("GTAG", "unknown")
-    jobid = data.get("job_id")
-    site_name = data.get("site_name", "unknown")
+    queuedata = getattr(infosys, 'queuedata', None)
+    catchall = getattr(queuedata, 'catchall', '') if queuedata else ''
 
-    # If GTAG is not set or not a URL, return as-is
-    if base_url == "unknown" or not base_url.startswith("http"):
-        return base_url
-
-    # Append PandaID to construct job-specific log directory URL
-    try:
-        # This points to the directory containing all logs for this specific job
-        if "perlmutter" in site_name.lower():
-            return f"{base_url}/{jobid}"
-        else:
-            return base_url
-    except Exception:
-        # Fall back to base URL if URL construction fails
-        return base_url
+    return build_job_pilot_id(os.environ.get("GTAG", "unknown"), data.get("job_id"), data.get("site_name"), catchall)
 
 
 def download_command(process: dict, workdir: str, base_urls: list) -> dict:

@@ -175,6 +175,65 @@ def _extract_proxy_from_response(res: Any, voms_role: str) -> str:
     raise ValueError(f"unrecognised proxy response format for role='{voms_role}': {res!r}")
 
 
+def _has_proxy(res: Any, voms_role: str) -> bool:
+    """Return ``True`` if *res* is a proxy response that contains a proxy.
+
+    Args:
+        res: Response from the PanDA server.
+        voms_role: VOMS role that was requested.
+
+    Returns:
+        ``True`` if a proxy can be extracted from *res*, ``False`` otherwise.
+    """
+    try:
+        _extract_proxy_from_response(res, voms_role)
+    except ValueError:
+        return False
+
+    return True
+
+
+def _request_proxy(url: str, data: dict[str, Any], voms_role: str) -> Any:
+    """Request a proxy from the PanDA server, with urllib first and curl as fallback.
+
+    urllib authenticates with the pilot's X.509 proxy. If urllib fails in transport (e.g. the TLS
+    handshake times out, as for PanDA ID 7454468472 at LRZ), or urllib TLS is known not to work on
+    this node, the request is sent with curl: first with the OIDC token (if one is configured),
+    then with the X.509 proxy if the token response holds no proxy. A server-side failure from
+    urllib (e.g. success=False) is returned as is.
+
+    Args:
+        url: PanDA server base URL.
+        data: Request parameters (role, dn).
+        voms_role: VOMS role that is requested (for log messages).
+
+    Returns:
+        The server response (dict), or an error string.
+    """
+    endpoint = f"{url}/api/v1/creds/get_proxy"
+    if https.urllib_tls_broken():
+        logger.info("urllib TLS does not work on this node - will download the proxy with curl")
+    else:
+        res = https.request2(endpoint, params=data)
+        if not https.is_transport_failure(res):
+            return res
+        logger.warning(f"unable to get proxy with role '{voms_role}' from panda server using urllib: {res} - will try curl")
+
+    token_name, _ = https.get_local_oidc_token_info()
+    if token_name:
+        res = https.request(endpoint, data=data, method="GET")
+        if _has_proxy(res, voms_role):
+            logger.info(f"downloaded proxy with role '{voms_role}' using curl and token authentication")
+            return res
+        logger.warning(f"curl with token authentication did not return a proxy with role '{voms_role}': {res} - will try X.509 authentication")
+
+    res = https.request(endpoint, data=data, method="GET", x509=True)
+    if _has_proxy(res, voms_role):
+        logger.info(f"downloaded proxy with role '{voms_role}' using curl and X.509 authentication")
+
+    return res
+
+
 def get_proxy(proxy_outfile_name: str, voms_role: str) -> tuple[bool, str]:
     """
     Download and store a proxy.
@@ -208,18 +267,7 @@ def get_proxy(proxy_outfile_name: str, voms_role: str) -> tuple[bool, str]:
             user = __import__(f"pilot.user.{pilot_user}.proxy", globals(), locals(), [pilot_user], 0)
             data: Dict[str, Any] = user.getproxy_dictionary(voms_role)
 
-            # New API endpoint
-            res = https.request2(f"{url}/api/v1/creds/get_proxy", params=data)
-
-            if res is None:
-                logger.error(f"unable to get proxy with role '{voms_role}' from panda server using urllib method")
-                # Fallback to old endpoint via curl-based helper (if still available)
-                res = https.request(f"{url}/server/panda/getProxy", data=data)
-                if res is None:
-                    logger.error(
-                        f"unable to get proxy with role '{voms_role}' from panda server using curl method"
-                    )
-                    return False, proxy_outfile_name
+            res = _request_proxy(url, data, voms_role)
 
             # Extract proxy from either new-style or old-style response.
             # _extract_proxy_from_response raises ValueError for string responses

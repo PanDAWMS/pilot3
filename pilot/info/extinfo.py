@@ -292,6 +292,16 @@ class ExtInfoProvider(DataLoader):
         # load full queue details
         r = self.load_schedconfig_data([pandaqueue], priority=schedconf_priority, cache_time=self.cache_time)
 
+        # Report field provenance, not contents. Primary queuedata wins over
+        # schedconfig when both define a scalar catchall or an inference list.
+        primary = master_data.get(pandaqueue) if isinstance(master_data, dict) else None
+        secondary = r.get(pandaqueue) if isinstance(r, dict) else None
+        for field in ('catchall', 'inference'):
+            in_primary = isinstance(primary, dict) and field in primary
+            in_secondary = isinstance(secondary, dict) and field in secondary
+            logger.info('IaaS external field: queue=%s field=%s queuedata_present=%s schedconfig_present=%s',
+                        pandaqueue, field, in_primary, in_secondary)
+
         # merge
         return merge_dict_data(r, master_data)
 
