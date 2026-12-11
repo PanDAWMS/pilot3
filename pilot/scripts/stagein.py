@@ -35,6 +35,7 @@ from pilot.info import (
     infosys,
     InfoService,
     FileSpec,
+    rsestatus,
 )
 from pilot.util.config import config
 from pilot.util.filehandling import (
@@ -449,7 +450,7 @@ if __name__ == '__main__':
     job = Job(produserid=args.produserid, jobid=args.jobid, taskid=args.taskid, jobdefinitionid=args.jobdefinitionid)
     trace_report.init(job)
 
-    https_setup()  # the X.509 proxy is needed for the RSE status download (CRIC API)
+    https_setup()  # SSL context for the RSE status download (CRIC cache)
 
     try:
         infoservice = InfoService()
@@ -491,6 +492,8 @@ if __name__ == '__main__':
         _xfiles = [FileSpec(filetype='input', **f) for f in files]
         xfiles += _xfiles
 
+    # use the RSE status already downloaded by the pilot, and hand back any status downloaded here
+    rsestatus.import_cache(args.workdir)
     try:
         client.prepare_sources(xfiles)
         client.transfer(xfiles, activity=activity, **kwargs)
@@ -498,6 +501,7 @@ if __name__ == '__main__':
         err = str(exc)
         errcode = -1
         message(err)
+    rsestatus.export_cache(args.workdir)
 
     # put file statuses in a dictionary to be written to file
     file_dictionary = {}  # { 'error': [error_diag, -1], 'lfn1': [status, status_code], 'lfn2':.., .. }

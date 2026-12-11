@@ -75,7 +75,7 @@ from pilot.common.exception import (
     NoSuchFile,
     PilotException,
 )
-from pilot.info import JobData
+from pilot.info import JobData, rsestatus
 from pilot.util.auxiliary import (
     set_pilot_state,
     check_for_final_server_update
@@ -297,6 +297,34 @@ def get_stagein_client(job: JobData, args: object, label: str = 'stage-in') -> t
     return client, activity, storage_activities
 
 
+def containerised_stage_in(job: JobData, args: object, label: str) -> None:
+    """Run the stage-in script (in a container) and share the RSE status with it.
+
+    The script runs in another process: it gets the RSE status already downloaded by the pilot
+    through a file in the job work directory, and any status it downloads itself is kept by the
+    pilot afterwards, so that CRIC is not contacted more often than once per cache period.
+    Failures are logged; the outcome is read from the file statuses by the caller.
+
+    Args:
+        job: Job object.
+        args: Pilot args object.
+        label: Label for the trace report (``stage-in``).
+    """
+    rsestatus.export_cache(job.workdir)
+    try:
+        eventtype, localsite, remotesite = get_trace_report_variables(job, label=label)
+        containerise_middleware(job, args, job.indata, eventtype, localsite, remotesite,
+                                label=label,
+                                container_type=job.infosys.queuedata.container_type.get("middleware"))
+    except PilotException as error:
+        logger.warning('stage-in containerisation threw a pilot exception: %s', error)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        logger.warning('stage-in containerisation threw an exception: %s', error)
+        logger.error(traceback.format_exc())
+    finally:
+        rsestatus.import_cache(job.workdir, remove=True)
+
+
 def _stage_in(args: object, job: JobData) -> bool:
     """Orchestrate the full stage-in pipeline for a job.
 
@@ -336,16 +364,7 @@ def _stage_in(args: object, job: JobData) -> bool:
     use_container = use_middleware_script(job.infosys.queuedata.container_type.get("middleware"))
     if use_container:
         logger.info('stage-in will be done in a container')
-        try:
-            eventtype, localsite, remotesite = get_trace_report_variables(job, label=label)
-            containerise_middleware(job, args, job.indata, eventtype, localsite, remotesite,
-                                    label=label,
-                                    container_type=job.infosys.queuedata.container_type.get("middleware"))
-        except PilotException as error:
-            logger.warning('stage-in containerisation threw a pilot exception: %s', error)
-        except Exception as error:
-            logger.warning('stage-in containerisation threw an exception: %s', error)
-            logger.error(traceback.format_exc())
+        containerised_stage_in(job, args, label)
     else:
         try:
             logger.info('stage-in will not be done in a container')
