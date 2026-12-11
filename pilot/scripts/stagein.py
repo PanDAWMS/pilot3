@@ -450,7 +450,7 @@ if __name__ == '__main__':
     job = Job(produserid=args.produserid, jobid=args.jobid, taskid=args.taskid, jobdefinitionid=args.jobdefinitionid)
     trace_report.init(job)
 
-    https_setup()  # the X.509 proxy is needed for the RSE status download (CRIC API)
+    https_setup()  # SSL context for the RSE status download (CRIC cache)
 
     try:
         infoservice = InfoService()

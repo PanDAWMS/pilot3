@@ -78,11 +78,14 @@ def _infosys(astorages: dict, catchall: str = '') -> types.SimpleNamespace:
 
 
 class _CacheTestCase(unittest.TestCase):
-    """Reset the module-level status cache around each test."""
+    """Reset the module-level status cache around each test (no jitter, unless a test sets it)."""
 
     def setUp(self):
         rsestatus.reset_cache()
         self.addCleanup(rsestatus.reset_cache)
+        patcher = patch('pilot.info.rsestatus.random.uniform', return_value=1.0)
+        self.mock_uniform = patcher.start()
+        self.addCleanup(patcher.stop)
 
 
 class TestOrderMode(unittest.TestCase):
@@ -151,31 +154,22 @@ class TestUrlAndTimeout(unittest.TestCase):
         os.environ.pop(rsestatus.URL_ENV, None)
 
     @patch('pilot.info.rsestatus.config')
-    def test_config_url_without_placeholder(self, mock_config):
-        mock_config.Information.rsestatus_url = ' https://cric/api/status/?json '
-        self.assertEqual(rsestatus.get_status_url(), 'https://cric/api/status/?json')
-        self.assertEqual(rsestatus.get_status_urls(['B', 'A']), ['https://cric/api/status/?json'])
+    def test_config_url(self, mock_config):
+        mock_config.Information.rsestatus_url = ' https://cric/cache/status.json '
+        self.assertEqual(rsestatus.get_status_url(), 'https://cric/cache/status.json')
 
     @patch('pilot.info.rsestatus.config')
     def test_env_overrides_config(self, mock_config):
-        mock_config.Information.rsestatus_url = 'https://cric/api/status/?json'
+        mock_config.Information.rsestatus_url = 'https://cric/cache/status.json'
         os.environ[rsestatus.URL_ENV] = ''
         self.assertEqual(rsestatus.get_status_url(), '')
-        self.assertEqual(rsestatus.get_status_urls(['A']), [])
-        os.environ[rsestatus.URL_ENV] = 'https://other/?json'
-        self.assertEqual(rsestatus.get_status_url(), 'https://other/?json')
+        os.environ[rsestatus.URL_ENV] = 'https://other/status.json'
+        self.assertEqual(rsestatus.get_status_url(), 'https://other/status.json')
 
-    @patch('pilot.info.rsestatus.config')
-    def test_one_url_per_rse(self, mock_config):
-        mock_config.Information.rsestatus_url = 'https://cric/api/status/?json&ddmendpoint={ddmendpoint}'
-        self.assertEqual(rsestatus.get_status_urls(['B', 'A', 'B']),
-                         ['https://cric/api/status/?json&ddmendpoint=B', 'https://cric/api/status/?json&ddmendpoint=A'])
-
-    def test_default_config_single_url(self):
-        # one request for all RSEs: per-RSE requests overloaded CRIC (DDoS complaint, 2026-12-10)
-        url = rsestatus.get_status_url()
-        self.assertEqual(url, 'https://atlas-cric.cern.ch/api/atlas/ddmendpointstatus/query/?json')
-        self.assertEqual(rsestatus.get_status_urls([DOWN, UP, 'FMPHI-UNIBA_SCRATCHDISK']), [url])
+    def test_default_config_cric_cache(self):
+        # one anonymous request for all RSEs, to the static CRIC cache file: per-RSE requests to the
+        # CRIC API (Django) overloaded CRIC (ATLASPANDA-1941, 2026-12-10)
+        self.assertEqual(rsestatus.get_status_url(), 'https://atlas-cric.cern.ch/cache/ddmendpointstatuses.json')
 
     def test_default_cache_time(self):
         self.assertEqual(rsestatus.get_cache_time(), 600)
@@ -200,18 +194,24 @@ class TestUrlAndTimeout(unittest.TestCase):
 
 
 class TestDownload(unittest.TestCase):
-    """X.509 download with curl fallback."""
+    """Anonymous download with curl fallback."""
 
     @patch('pilot.info.rsestatus.https')
     def test_urllib_ok(self, mock_https):
-        mock_https.send_x509_request.return_value = (True, '{}')
+        mock_https.download_file.return_value = b'{}'
         self.assertEqual(rsestatus.download('https://cric', 30), '{}')
-        mock_https.send_x509_request.assert_called_once_with('https://cric', timeout=30)
+        mock_https.download_file.assert_called_once_with('https://cric', timeout=30)
+        mock_https.send_x509_request.assert_not_called()  # the CRIC cache is public
         mock_https.request.assert_not_called()
 
     @patch('pilot.info.rsestatus.https')
+    def test_urllib_text(self, mock_https):
+        mock_https.download_file.return_value = '{"A": {}}'
+        self.assertEqual(rsestatus.download('https://cric', 30), '{"A": {}}')
+
+    @patch('pilot.info.rsestatus.https')
     def test_failure_without_curl_fallback(self, mock_https):
-        mock_https.send_x509_request.return_value = (False, 'HTTP Error 403')
+        mock_https.download_file.return_value = ''
         mock_https.urllib_tls_broken.return_value = False
         with self.assertLogs('pilot.info.rsestatus', level='WARNING'):
             self.assertIsNone(rsestatus.download('https://cric', 30))
@@ -219,7 +219,7 @@ class TestDownload(unittest.TestCase):
 
     @patch('pilot.info.rsestatus.https')
     def test_curl_fallback(self, mock_https):
-        mock_https.send_x509_request.return_value = (False, 'handshake timed out')
+        mock_https.download_file.return_value = ''
         mock_https.urllib_tls_broken.return_value = True
         mock_https.request.return_value = '{"A": {}}'
         with self.assertLogs('pilot.info.rsestatus', level='WARNING'):
@@ -228,48 +228,11 @@ class TestDownload(unittest.TestCase):
 
     @patch('pilot.info.rsestatus.https')
     def test_curl_fallback_fails(self, mock_https):
-        mock_https.send_x509_request.return_value = (False, 'handshake timed out')
+        mock_https.download_file.return_value = ''
         mock_https.urllib_tls_broken.return_value = True
         mock_https.request.return_value = 'failed to send request: curl exit 7'
         with self.assertLogs('pilot.info.rsestatus', level='WARNING'):
             self.assertIsNone(rsestatus.download('https://cric', 30))
-
-
-def _cric_query(url: str, _timeout: int) -> str:
-    """Fake the CRIC API: the ddmendpoint filter returns only that RSE ({} when not listed)."""
-    rse = url.split('ddmendpoint=')[1]
-    return json.dumps({rse: CRIC_DATA[rse]} if rse in CRIC_DATA else {})
-
-
-class TestGetRseStatusPerRse(_CacheTestCase):
-    """One request per RSE with the ddmendpoint filter."""
-
-    def setUp(self):
-        super().setUp()
-        patcher = patch('pilot.info.rsestatus.get_status_url', return_value='https://cric/?json&ddmendpoint={ddmendpoint}')
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    @patch('pilot.info.rsestatus.download', side_effect=_cric_query)
-    def test_per_rse_and_cached(self, mock_download):
-        status = rsestatus.get_rse_status([DOWN, UP])
-        self.assertEqual(list(status), [DOWN])
-        self.assertEqual(rsestatus.get_value(status, UP, 'write_lan'), 'ON')
-        self.assertEqual([call.args[0] for call in mock_download.call_args_list],
-                         [f'https://cric/?json&ddmendpoint={DOWN}', f'https://cric/?json&ddmendpoint={UP}'])
-        rsestatus.get_rse_status([UP, DOWN])  # log stage-out right after the output: no new download
-        self.assertEqual(mock_download.call_count, 2)
-
-    @patch('pilot.info.rsestatus.download', side_effect=[None, json.dumps({})])
-    def test_failure_stops_and_keeps_order(self, mock_download):
-        with self.assertLogs('pilot.info.rsestatus', level='WARNING'):
-            self.assertIsNone(rsestatus.get_rse_status([DOWN, UP]))
-        self.assertEqual(mock_download.call_count, 1)  # the remaining RSEs are not tried
-
-    @patch('pilot.info.rsestatus.download', return_value='["unexpected"]')
-    def test_unexpected_response(self, _mock_download):
-        with self.assertLogs('pilot.info.rsestatus', level='WARNING'):
-            self.assertIsNone(rsestatus.get_rse_status([DOWN]))
 
 
 class TestGetRseStatus(_CacheTestCase):
@@ -330,6 +293,11 @@ class TestGetRseStatus(_CacheTestCase):
             rsestatus.get_rse_status([DOWN])
         self.assertEqual(mock_download.call_count, 2)
 
+    @patch('pilot.info.rsestatus.download', return_value='["unexpected"]')
+    def test_unexpected_response(self, _mock_download):
+        with self.assertLogs('pilot.info.rsestatus', level='WARNING'):
+            self.assertIsNone(rsestatus.get_rse_status([DOWN]))
+
     @patch('pilot.info.rsestatus.download', return_value='<html>login</html>')
     def test_unparsable_response(self, _mock_download):
         with self.assertLogs('pilot.info.rsestatus', level='WARNING'):
@@ -338,6 +306,28 @@ class TestGetRseStatus(_CacheTestCase):
     @patch('pilot.info.rsestatus.download', return_value=json.dumps({}))
     def test_nothing_listed_is_not_a_failure(self, _mock_download):
         self.assertEqual(rsestatus.get_rse_status([DOWN, UP]), {})
+
+    def test_expiry_jitter(self):
+        # up to 20% random jitter, so that pilots do not all come back at the same moment (suggested by CRIC)
+        self.assertEqual(rsestatus.CACHE_JITTER, 0.2)
+        self.mock_uniform.side_effect = lambda low, high: high
+        self.assertAlmostEqual(rsestatus.get_expiry(1000.0), 1000.0 + 720)
+        self.mock_uniform.side_effect = lambda low, high: low
+        self.assertAlmostEqual(rsestatus.get_expiry(1000.0), 1000.0 + 600)
+        self.mock_uniform.assert_called_with(1.0, 1.2)
+
+    @patch('pilot.info.rsestatus.time')
+    @patch('pilot.info.rsestatus.download', return_value=json.dumps(CRIC_DATA))
+    def test_jitter_extends_the_cache_period(self, mock_download, mock_time):
+        self.mock_uniform.return_value = 1.2  # this pilot drew the maximal jitter: 720 s
+        mock_time.time.return_value = 1000.0
+        rsestatus.get_rse_status([DOWN])
+        mock_time.time.return_value = 1000.0 + 719
+        rsestatus.get_rse_status([DOWN])
+        self.assertEqual(mock_download.call_count, 1)
+        mock_time.time.return_value = 1000.0 + 720
+        rsestatus.get_rse_status([DOWN])
+        self.assertEqual(mock_download.call_count, 2)
 
     @patch('pilot.info.rsestatus.download')
     def test_not_configured(self, mock_download):
@@ -395,12 +385,13 @@ class TestCacheFile(_CacheTestCase):
     @patch('pilot.info.rsestatus.time')
     def test_expired_entries_not_exported(self, mock_time):
         mock_time.time.return_value = 1000.0
-        rsestatus._cache[self.URL] = (1000.0 - rsestatus.DEFAULT_CACHE_TIME, {})  # pylint: disable=protected-access
+        rsestatus._cache[self.URL] = (1000.0, {})  # pylint: disable=protected-access
+        rsestatus._cache['https://valid'] = (1000.5, {})  # pylint: disable=protected-access
         rsestatus.export_cache(self.tmpdir)
         with open(self._path(), encoding='utf-8') as _file:
-            self.assertEqual(json.load(_file), {})
+            self.assertEqual(json.load(_file), {'https://valid': [1000.5, {}]})
 
-    def test_newer_entry_wins(self):
+    def test_later_expiry_wins(self):
         rsestatus._cache[self.URL] = (2000.0, {'A': {}})  # pylint: disable=protected-access
         with open(self._path(), 'w', encoding='utf-8') as _file:
             json.dump({self.URL: [1000.0, {'B': {}}], 'https://other': [1500.0, None]}, _file)
