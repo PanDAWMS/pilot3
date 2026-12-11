@@ -445,8 +445,9 @@ class StagingClient:
         """Order RSEs by their current CRIC status, so that unavailable RSEs are tried last.
 
         The configured order is kept among RSEs with the same status, and when the
-        status is disabled for the queue, not used for the activity, or not available.
-        The status is only downloaded when there is something to order.
+        status is disabled for the queue, not used for the activity, or not available
+        (logged once per client). The status is only downloaded when there is something
+        to order, and at most once per cache period (see :mod:`pilot.info.rsestatus`).
 
         Args:
             rses: RSE names in their configured order.
@@ -461,14 +462,29 @@ class StagingClient:
             return rses
 
         status = rsestatus.get_rse_status(rses)
+        if status is None:
+            self.log_once(f'[{activity}] RSE status is not available - will try RSEs in the configured order {rses}')
+            return rses
+
         ordered = rsestatus.order_rses(rses, activity, status, mode)
         if ordered != rses:
-            self.logger.info(f'[{activity}] RSE status ({mode}): {rsestatus.describe(rses, activity, status)} '
-                             f'- will try RSEs in the order {ordered} instead of {rses}')
+            self.log_once(f'[{activity}] RSE status ({mode}): {rsestatus.describe(rses, activity, status)} '
+                          f'- will try RSEs in the order {ordered} instead of {rses}')
         elif status:
             self.logger.debug(f'[{activity}] RSE status ({mode}): {rsestatus.describe(rses, activity, status)} - order unchanged')
 
         return ordered
+
+    def log_once(self, message: str) -> None:
+        """Log an info message unless this client has already logged it (e.g. once per output file).
+
+        Args:
+            message: Message to log.
+        """
+        logged = self.__dict__.setdefault('_logged_messages', set())
+        if message not in logged:
+            logged.add(message)
+            self.logger.info(message)
 
     def print_replicas(self, replicas: list, label: str = 'unsorted') -> None:
         """Log a labelled summary of replica PFNs for debugging.

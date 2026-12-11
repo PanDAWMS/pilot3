@@ -42,11 +42,17 @@ catchall field:
   a ``TEST`` read_wan status also counts, since the output may then not be
   exportable).
 
-The status is downloaded on demand, just before it is needed, and kept for a short
-time only, so that stage-in and stage-out use fresh information. With a
-``{ddmendpoint}`` placeholder in the URL (CRIC filter ``ddmendpoint=<RSE>``), only
-the RSEs of interest are downloaded, one request per RSE. A failed download leaves
-the order unchanged.
+The status of all RSEs is downloaded with a single anonymous request from the CRIC
+cache (``/cache/ddmendpointstatuses.json``: a static file refreshed by CRIC every 10
+minutes, same content as the ``ddmendpointstatus`` API without a filter), on demand,
+and kept for ``[Information] rsestatus_cache_time`` seconds (default 10 minutes) plus a
+random jitter of up to :data:`CACHE_JITTER` of that, so that pilots do not come back
+at the same moment. Every pilot downloads it at most once per that period, whatever
+the number of jobs, RSEs, replicas and stage-in/out steps. A failed download is kept
+just as long, so a slow or unavailable CRIC is not retried before the period is over
+(no retry storms); the configured order is used in the meantime. The containerised
+stage-in script shares the pilot's status through a file in the job work directory
+(see :func:`export_cache`).
 """
 
 from __future__ import annotations
@@ -54,10 +60,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
+import threading
 import time
 from collections.abc import Iterable
 from typing import Any
-from urllib.parse import quote
 
 from pilot.util import https
 from pilot.util.auxiliary import get_key_value
@@ -80,10 +87,11 @@ RANK_ON = 0
 RANK_TEST = 1
 RANK_OFF = 2
 
-CACHE_TIME = 120  # seconds; covers the output and log stage-out of one job, but not stage-in and stage-out
+DEFAULT_CACHE_TIME = 600  # seconds; downloaded status (and failures) are kept this long (plus jitter)
+CACHE_JITTER = 0.2  # up to 20% longer, at random, to spread the downloads of many pilots
 DEFAULT_TIMEOUT = 30  # seconds
+CACHE_FILE = 'rse_status_cache.json'  # shares the status with the containerised stage-in script (job work directory)
 URL_ENV = 'RSESTATUS_SERVER_URL'
-RSE_PLACEHOLDER = '{ddmendpoint}'
 
 READ_LAN = 'read_lan'
 READ_WAN = 'read_wan'
@@ -102,9 +110,10 @@ STATUS_ACTIVITIES = {
     'pl': WRITE_LAN,
 }
 
-# downloaded status by URL: {url: (download time, status)}; failed downloads are cached too (status None),
-# so that a slow or broken CRIC delays a stage-out only once
+# downloaded status by URL: {url: (expiry time, status)}; failed downloads are cached too (status None),
+# so that a slow or broken CRIC is contacted at most once per cache period
 _cache: dict[str, tuple[float, dict | None]] = {}
+_lock = threading.Lock()  # one download at a time (stage-in and stage-out threads)
 
 
 def reset_cache() -> None:
@@ -176,39 +185,18 @@ def parse_rse_status(data: Any, rses: Iterable[str] | None = None) -> dict:
 
 
 def get_status_url() -> str:
-    """Return the configured URL (template) of the RSE status API, or an empty string when not configured.
+    """Return the configured URL of the RSE status (all RSEs), or an empty string when not configured.
 
     The ``RSESTATUS_SERVER_URL`` environment variable has precedence over ``[Information] rsestatus_url``.
 
     Returns:
-        URL string, possibly containing a ``{ddmendpoint}`` placeholder.
+        URL string.
     """
     url = os.environ.get(URL_ENV)
     if url is None:
         url = getattr(config.Information, 'rsestatus_url', '') or ''
 
     return url.strip()
-
-
-def get_status_urls(rses: Iterable[str]) -> list:
-    """Return the URLs to download the status of the given RSEs from.
-
-    With a ``{ddmendpoint}`` placeholder there is one URL per RSE (CRIC filter ``ddmendpoint=<RSE>``),
-    otherwise the single URL returns the status of all RSEs.
-
-    Args:
-        rses: RSEs of interest.
-
-    Returns:
-        List of URLs; empty when the status is not configured.
-    """
-    url = get_status_url()
-    if not url:
-        return []
-    if RSE_PLACEHOLDER not in url:
-        return [url]
-
-    return [url.replace(RSE_PLACEHOLDER, quote(rse, safe='')) for rse in dict.fromkeys(rses)]
 
 
 def get_timeout() -> int:
@@ -225,8 +213,22 @@ def get_timeout() -> int:
     return timeout if timeout > 0 else DEFAULT_TIMEOUT
 
 
+def get_cache_time() -> int:
+    """Return how long a downloaded status (or a failed download) is kept.
+
+    Returns:
+        ``[Information] rsestatus_cache_time`` in seconds, or :data:`DEFAULT_CACHE_TIME`.
+    """
+    try:
+        cache_time = int(getattr(config.Information, 'rsestatus_cache_time', DEFAULT_CACHE_TIME))
+    except (TypeError, ValueError):
+        cache_time = DEFAULT_CACHE_TIME
+
+    return cache_time if cache_time > 0 else DEFAULT_CACHE_TIME
+
+
 def download(url: str, timeout: int) -> str | None:
-    """Download the RSE status with X.509 authentication (CRIC API).
+    """Download the RSE status (public CRIC cache: anonymous HTTPS, no X.509 needed).
 
     Uses urllib first; when urllib TLS is known to be broken on this node, curl is tried as well.
 
@@ -237,12 +239,15 @@ def download(url: str, timeout: int) -> str | None:
     Returns:
         Response text, or ``None`` on failure.
     """
-    ok, text = https.send_x509_request(url, timeout=timeout)
-    if ok:
-        return text
-    logger.warning(f'failed to download the RSE status from {url}: {text}')
+    content = https.download_file(url, timeout=timeout)
+    if isinstance(content, bytes):
+        content = content.decode('utf-8', errors='replace')
+    if content:
+        return content
+    logger.warning(f'failed to download the RSE status from {url}')
 
     if https.urllib_tls_broken():
+        # the proxy (not the PanDA token) is offered to CRIC, which ignores it for the public cache
         res = https.request(url, method='GET', x509=True, plain=True)
         if isinstance(res, str) and res and not res.startswith('failed to send request'):
             return res
@@ -251,10 +256,22 @@ def download(url: str, timeout: int) -> str | None:
     return None
 
 
-def fetch(url: str) -> dict | None:
-    """Return the parsed status from a URL, downloaded unless a download is less than :data:`CACHE_TIME` seconds old.
+def get_expiry(now: float) -> float:
+    """Return when a status downloaded (or a download failed) at ``now`` expires.
 
-    Failures are cached too, so that a slow or broken CRIC delays a stage-out only once.
+    Args:
+        now: Time of the download.
+
+    Returns:
+        Expiry time: ``now`` plus the cache time and a random jitter of up to :data:`CACHE_JITTER` of it.
+    """
+    return now + get_cache_time() * random.uniform(1.0, 1.0 + CACHE_JITTER)
+
+
+def fetch(url: str) -> dict | None:
+    """Return the parsed status from a URL, downloaded unless the last attempt has not expired (see :func:`get_expiry`).
+
+    Failures are cached too, so that a slow or broken CRIC is contacted at most once per cache period.
 
     Args:
         url: Status URL.
@@ -262,11 +279,30 @@ def fetch(url: str) -> dict | None:
     Returns:
         Parsed status dict (see :func:`parse_rse_status`), or ``None`` if it could not be downloaded or parsed.
     """
-    now = time.time()
-    cached = _cache.get(url)
-    if cached and now - cached[0] < CACHE_TIME:
-        return cached[1]
+    with _lock:
+        now = time.time()
+        cached = _cache.get(url)
+        if cached and now < cached[0]:
+            return cached[1]
 
+        status = _download_status(url)
+        expiry = get_expiry(now)
+        if status is None:
+            logger.warning(f'RSE status is not available - will not try to download it again for {int(expiry - now)} s')
+        _cache[url] = (expiry, status)
+
+    return status
+
+
+def _download_status(url: str) -> dict | None:
+    """Download and parse the status from a URL.
+
+    Args:
+        url: Status URL.
+
+    Returns:
+        Parsed status dict, or ``None`` if it could not be downloaded or parsed.
+    """
     status = None
     text = download(url, get_timeout())
     if text is not None:
@@ -279,33 +315,86 @@ def fetch(url: str) -> dict | None:
                 status = parse_rse_status(data)
             else:
                 logger.warning(f'unexpected RSE status from {url}: {text[:256]}')
-    _cache[url] = (now, status)
 
     return status
 
 
-def get_rse_status(rses: Iterable[str]) -> dict:
+def get_rse_status(rses: Iterable[str]) -> dict | None:
     """Return the current CRIC status of the given RSEs.
-
-    If the status of any of the RSEs cannot be downloaded, no status is returned (the
-    remaining RSEs are not tried), so that the configured order is kept.
 
     Args:
         rses: RSEs of interest.
 
     Returns:
         Dict ``{rse: {activity: {'value': .., 'provider': .., 'reason': ..}}}``; RSEs that are fully
-        available are missing, and the dict is empty when the status is not configured or not available.
+        available are missing, and the dict is empty when the status is not configured.
+        ``None`` when the status could not be downloaded.
     """
-    rses = list(rses)
-    status = {}
-    for url in get_status_urls(rses):
-        result = fetch(url)
-        if result is None:
-            return {}
-        status.update(result)
+    url = get_status_url()
+    if not url:
+        return {}
+    status = fetch(url)
+    if status is None:
+        return None
 
     return {rse: status[rse] for rse in rses if rse in status}
+
+
+def export_cache(directory: str) -> None:
+    """Write the cached status to a file in the given directory, for a stage-in script that runs in another process.
+
+    Only entries that are still valid are written. Failures are logged and ignored.
+
+    Args:
+        directory: Directory shared with the script (the job work directory).
+    """
+    now = time.time()
+    with _lock:
+        entries = {url: [expiry, status] for url, (expiry, status) in _cache.items() if now < expiry}
+    try:
+        with open(os.path.join(directory, CACHE_FILE), 'w', encoding='utf-8') as _file:
+            json.dump(entries, _file)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning(f'failed to write the RSE status cache file: {exc}')
+
+
+def import_cache(directory: str, remove: bool = False) -> None:
+    """Add the entries of a status cache file (see :func:`export_cache`) that expire later than the cached ones.
+
+    Malformed entries are skipped; a missing or unreadable file is ignored.
+
+    Args:
+        directory: Directory containing the cache file.
+        remove: Remove the file afterwards.
+    """
+    path = os.path.join(directory, CACHE_FILE)
+    try:
+        with open(path, encoding='utf-8') as _file:
+            entries = json.load(_file)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        logger.warning(f'failed to read the RSE status cache file: {exc}')
+        entries = {}
+    finally:
+        if remove:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    if not isinstance(entries, dict):
+        return
+    with _lock:
+        for url, entry in entries.items():
+            if not (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], (int, float))):
+                continue
+            expiry, status = entry
+            if status is not None and not isinstance(status, dict):
+                continue
+            cached = _cache.get(url)
+            if cached is None or expiry > cached[0]:
+                _cache[url] = (float(expiry), status)
 
 
 def get_value(status: dict, rse: str, activity: str) -> str:
